@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import * as XLSX from "xlsx";
 import html2canvas from "html2canvas";
 import {
@@ -1332,15 +1332,26 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
     [historial, desde, hasta]
   );
 
+  // Por barco: viajes totales y detalle de sus pedidos (un pedido cuenta una vez aunque sirvan varias bateas).
   const resumenPorBarco = useMemo(() => {
     const mapa = {};
     filtrado.forEach((p) => p.lineas.forEach((l) => {
-      if (!mapa[l.barcoNombre]) mapa[l.barcoNombre] = { viajes: 0, pedidos: 0 };
-      mapa[l.barcoNombre].viajes += l.viajes;
-      mapa[l.barcoNombre].pedidos += 1;
+      const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { viajes: 0, porPedido: new Map() });
+      d.viajes += l.viajes;
+      const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, viajes: 0, poligonos: new Set(), corregido: false };
+      e.viajes += l.viajes;
+      if (l.poligonoNombre) e.poligonos.add(l.poligonoNombre);
+      if ((l.correcciones || []).length) e.corregido = true;
+      d.porPedido.set(p.id, e);
     }));
-    return Object.entries(mapa).sort((a, b) => b[1].viajes - a[1].viajes);
+    return Object.entries(mapa)
+      .map(([nombre, d]) => {
+        const lista = [...d.porPedido.values()].sort((a, b) => (b.fecha || "").localeCompare(a.fecha || "") || b.ts - a.ts);
+        return [nombre, { viajes: d.viajes, pedidos: lista.length, lista }];
+      })
+      .sort((a, b) => b[1].viajes - a[1].viajes);
   }, [filtrado]);
+  const [barcoAbierto, setBarcoAbierto] = useState(null);
 
   const exportarExcel = () => {
     const wb = XLSX.utils.book_new();
@@ -1507,14 +1518,41 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
             </thead>
             <tbody>
               {resumenPorBarco.length === 0 && <tr><td colSpan={4} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>}
-              {resumenPorBarco.map(([nombre, d], i) => (
-                <tr key={nombre} style={{ background: i % 2 === 0 ? C.surface : C.bg, borderBottom: `1px solid ${C.border}` }}>
-                  <td style={{ padding: "10px 16px", fontWeight: 600, color: C.text }}>{nombre}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.viajes}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round((d.viajes / d.pedidos) * 10) / 10}</td>
-                </tr>
-              ))}
+              {resumenPorBarco.map(([nombre, d], i) => {
+                const abierto = barcoAbierto === nombre;
+                return (
+                  <Fragment key={nombre}>
+                    <tr onClick={() => setBarcoAbierto(abierto ? null : nombre)} title={abierto ? "Ocultar pedidos" : "Ver pedidos de este barco"}
+                      style={{ background: abierto ? C.navy : i % 2 === 0 ? C.surface : C.bg, borderBottom: `1px solid ${C.border}`, cursor: "pointer" }}>
+                      <td style={{ padding: "10px 16px", fontWeight: 600, color: C.text }}>
+                        <span style={{ display: "inline-block", width: 14, color: C.accent }}>{abierto ? "▾" : "▸"}</span>{nombre}
+                      </td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.viajes}</td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round((d.viajes / d.pedidos) * 10) / 10}</td>
+                    </tr>
+                    {abierto && (
+                      <tr style={{ background: C.bg, borderBottom: `1px solid ${C.border}` }}>
+                        <td colSpan={4} style={{ padding: "8px 16px 14px 34px" }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {d.lista.map((e) => (
+                              <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : "#0a2010", fontSize: 13 }}>
+                                <span style={{ color: C.text }}>
+                                  <span className="mono" style={{ fontWeight: 700 }}>{e.fecha}</span>
+                                  {e.desc && <span style={{ marginLeft: 10, color: C.textMid }}>{e.desc}</span>}
+                                  {e.poligonos.size > 0 && <span style={{ marginLeft: 8, color: C.textDim, fontSize: 11 }}>· {[...e.poligonos].join(", ")}</span>}
+                                  {e.corregido && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange }} title="Este viaje se corrigió">✎</span>}
+                                </span>
+                                <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{e.viajes} viaje{e.viajes !== 1 ? "s" : ""}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
