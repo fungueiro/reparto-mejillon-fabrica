@@ -2025,7 +2025,9 @@ export default function App() {
     if (skipSave.current) { skipSave.current = false; return; }
     if (role !== "oficinista") return;
     const t = setTimeout(() => {
-      guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial })
+      // Las fotos de recálculo no viajan en el estado (el servidor las ignora): van aparte, solo si cambian.
+      const historialLigero = historial.map(({ foto, dec, rechazadas, ...p }) => p);
+      guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial: historialLigero })
         .then(() => {
           setOffline(false);
           // Después del estado (las filas del historial ya existen): fotos de recálculo, solo si cambiaron.
