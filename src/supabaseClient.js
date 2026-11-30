@@ -68,6 +68,23 @@ export async function guardarEstado(estado) {
   return true;
 }
 
+/* ── FOTOS PARA EL RECÁLCULO DE CORRECCIONES (migración 03) ─────
+   Solo oficina. Si la migración no está aplicada, la RPC no existe:
+   se devuelve null/false y la app corrige con el método aproximado. */
+export async function cargarRecalculo() {
+  if (!sesion || sesion.rol !== "oficinista") return null;
+  const { data, error } = await supabase.rpc("cargar_recalculo", { p_pass: sesion.pass });
+  if (error) { console.warn("Fotos de recálculo no disponibles:", error.message); return null; }
+  return data || [];
+}
+
+export async function guardarRecalculo(lista) {
+  if (!sesion || sesion.rol !== "oficinista") return false;
+  const { error } = await supabase.rpc("guardar_recalculo", { p_pass: sesion.pass, p_data: lista });
+  if (error) { console.warn("No se guardaron las fotos de recálculo:", error.message); return false; }
+  return true;
+}
+
 /* ── CONTRASEÑA Y PINS ──────────────────────────────────────── */
 
 export async function cambiarPassOficinista(actual, nueva) {

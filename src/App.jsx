@@ -3,7 +3,7 @@ import * as XLSX from "xlsx";
 import html2canvas from "html2canvas";
 import {
   listarBarcos, entrarOficinista, entrarPatron, cerrarSesion,
-  cargarEstado, guardarEstado, cambiarPassOficinista, cambiarPinBarco,
+  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cambiarPassOficinista, cambiarPinBarco,
   contarBarcosSinPin,
 } from "./supabaseClient";
 
@@ -68,6 +68,172 @@ function viajesParaQueLeToque(batea, bateas, barcos, cierres, exclusiones) {
       if (bateaActiva(x, barcos, cierres, exclusiones)) reales += 1;
     });
   return { reales, posibles };
+}
+
+// Aplica las decisiones de un pedido a la lista.
+// dec = { s: [ids que sirven], r: [ids que rechazan], j: [medias bateas que saltan turno] }.
+// Devuelve la lista nueva, el estado previo de las servidas (info) y de las que rechazan (rechazadas).
+function aplicarPedido(bateas, dec) {
+  let arr = [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => ({ ...b }));
+  const sirven = new Set(dec.s), rechazan = new Set(dec.r), saltan = new Set(dec.j || []);
+  const rotaIds = new Set();
+  const info = {};
+  const rechazadas = [];
+  arr = arr.map((b) => {
+    // Media batea en turno de salto: rota al final SIN servir y alterna su turno.
+    // (También si se marcó "sirve" estando en turno de salto.)
+    if (saltan.has(b.id) || (sirven.has(b.id) && b.media && b.mediaSalta)) {
+      rotaIds.add(b.id);
+      return { ...b, mediaSalta: false };
+    }
+    if (sirven.has(b.id)) {
+      const nuevoAcum = Math.max(0, b.viajesAcum - 1);
+      info[b.id] = { acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0, mediaSaltaPrev: !!b.mediaSalta };
+      // Rota al final SOLO si no le queda cupo acumulado pendiente.
+      // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
+      // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
+      if (nuevoAcum === 0) rotaIds.add(b.id);
+      // Si es media batea, tras servir pasa a "salta" para el próximo turno.
+      return { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0, mediaSalta: b.media ? true : b.mediaSalta };
+    }
+    if (rechazan.has(b.id)) {
+      let rech = b.rechazosAcum + 1;
+      let acum = b.viajesAcum;
+      if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
+      rechazadas.push({ bateaId: b.id, acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, perdioAcum: b.viajesAcum > 0 && acum === 0 });
+      return { ...b, rechazosAcum: rech, viajesAcum: acum };
+    }
+    return b;
+  });
+  // Los que rotan van al final (preservando su orden relativo); los demás mantienen su sitio.
+  return { bateas: recalc([...arr.filter((b) => !rotaIds.has(b.id)), ...arr.filter((b) => rotaIds.has(b.id))]), info, rechazadas };
+}
+
+// Foto compacta de la lista (orden + estado) guardada antes de cada pedido para recalcular correcciones.
+// Solo se conserva en los últimos MAX_FOTOS pedidos (≈35 bytes por batea y pedido, solo en este equipo).
+const MAX_FOTOS = 30;
+const fotoLista = (bateas) =>
+  [...bateas].sort((a, b) => a.posicion - b.posicion)
+    .map((b) => [b.id, b.barcoId, b.poligonoId, b.viajesAcum, b.rechazosAcum, b.media ? 1 : 0, b.mediaSalta ? 1 : 0]);
+const desdeFoto = (foto) =>
+  foto.map(([id, barcoId, poligonoId, viajesAcum, rechazosAcum, media, mediaSalta], i) =>
+    ({ id, barcoId, poligonoId, posicion: i + 1, viajesAcum, rechazosAcum, media: !!media, mediaSalta: !!mediaSalta }));
+const podarFotos = (historial) => {
+  const recientes = new Set([...historial].sort((a, b) => b.ts - a.ts).slice(0, MAX_FOTOS).map((p) => p.id));
+  return historial.map((p) => (recientes.has(p.id) || !p.foto ? p : { ...p, foto: undefined, dec: undefined }));
+};
+
+// Lo que se guarda en Supabase (columna historial.recalculo) para poder recalcular en cualquier equipo.
+const paqueteRecalculo = (historial) =>
+  historial.filter((p) => p.foto && p.dec)
+    .map((p) => ({ id: p.id, recalculo: { foto: p.foto, dec: p.dec, rechazadas: p.rechazadas || [] } }));
+
+// Lleva a `estado` los cambios hechos FUERA de los pedidos (flota, reaperturas de cierres, correcciones
+// aproximadas) que hay entre `esperado` (lo que dejó un pedido) y `real` (lo que había antes del siguiente).
+function aplicarCambiosExternos(estado, esperado, real) {
+  const mEsp = new Map(esperado.map((b) => [b.id, b]));
+  const mReal = new Map(real.map((b) => [b.id, b]));
+  let arr = estado.filter((b) => !mEsp.has(b.id) || mReal.has(b.id)).map((b) => {
+    const e = mEsp.get(b.id), r = mReal.get(b.id);
+    if (!e || !r) return b;
+    // Media batea activada/desactivada en Flota entre pedidos: manda el valor real.
+    const mediaExterna = !!r.media !== !!e.media || !!r.mediaSalta !== !!e.mediaSalta;
+    return {
+      ...b, barcoId: r.barcoId, poligonoId: r.poligonoId,
+      ...(mediaExterna ? { media: !!r.media, mediaSalta: !!r.mediaSalta } : {}),
+      viajesAcum: Math.max(0, b.viajesAcum + r.viajesAcum - e.viajesAcum),
+      rechazosAcum: Math.max(0, b.rechazosAcum + r.rechazosAcum - e.rechazosAcum),
+    };
+  });
+  const realOrd = [...real].sort((a, b) => a.posicion - b.posicion);
+  realOrd.forEach((r, i) => {
+    if (mEsp.has(r.id) || arr.some((b) => b.id === r.id)) return;
+    // Batea nueva: se inserta delante de la siguiente batea ya existente en la lista real;
+    // si no hay ninguna detrás (caso normal: las altas van al final), se añade al final.
+    const sig = realOrd.slice(i + 1).find((x) => mEsp.has(x.id));
+    const idx = sig ? arr.findIndex((b) => b.id === sig.id) : -1;
+    if (idx < 0) arr.push({ ...r }); else arr.splice(idx, 0, { ...r });
+  });
+  return recalc(arr);
+}
+
+// Recálculo EXACTO: rehace desde el pedido corregido todos los pedidos posteriores con sus mismas
+// decisiones, y conserva los cambios externos entre pedidos. Devuelve null si faltan fotos, o
+// { error } si con la corrección alguna batea que sirvió dejaría de poder servir (media batea en salto).
+function recalcularDesde(historial, bateasActuales, pedidoId, nuevaDec, cambio = {}) {
+  const orden = [...historial].sort((a, b) => a.ts - b.ts);
+  const k = orden.findIndex((p) => p.id === pedidoId);
+  if (k < 0 || orden.slice(k).some((p) => !p.foto || !p.dec)) return null;
+  let estado = desdeFoto(orden[k].foto);
+  const actualizados = {};
+  for (let j = k; j < orden.length; j++) {
+    const p = orden[j];
+    const dec = j === k ? nuevaDec : p.dec;
+    const fotoNueva = fotoLista(estado);
+    const nuevo = aplicarPedido(estado, dec);
+    const original = aplicarPedido(desdeFoto(p.foto), p.dec);
+    const esperado = original.bateas;
+    // Las que sirvieron de verdad tienen que seguir sirviendo en la repetición.
+    const debenServir = Object.keys(original.info).filter((id) => !(j === k && id === cambio.de));
+    if (j === k && cambio.a) debenServir.push(cambio.a);
+    const noSirve = debenServir.find((id) => !nuevo.info[id] && estado.some((b) => b.id === id));
+    if (noSirve) return { error: noSirve, pedidoId: p.id };
+    const real = j + 1 < orden.length ? desdeFoto(orden[j + 1].foto) : bateasActuales;
+    // Si entre pedidos alguien reordenó la lista a mano (corrección aproximada de un pedido viejo),
+    // la repetición no es fiable: se renuncia al recálculo exacto.
+    const ids = new Set(esperado.map((b) => b.id));
+    const ordReal = [...real].sort((a, b) => a.posicion - b.posicion).map((b) => b.id).filter((id) => ids.has(id));
+    const comunes = new Set(ordReal);
+    if (ordReal.join() !== esperado.map((b) => b.id).filter((id) => comunes.has(id)).join()) return null;
+    estado = aplicarCambiosExternos(nuevo.bateas, esperado, real);
+    actualizados[p.id] = { foto: fotoNueva, dec, info: nuevo.info, rechazadas: nuevo.rechazadas };
+  }
+  return { bateas: estado, actualizados, nPosteriores: orden.length - 1 - k };
+}
+
+// Corrección de un viaje registrado a la batea equivocada (A) que en realidad sirvió B.
+// Compensa sobre el estado ACTUAL de la lista (pueden haber pasado pedidos después):
+//  · A recupera el cupo acumulado consumido y su contador de rechazos previo.
+//  · B queda como servida: consume 1 de acumulado (si tenía) y resetea rechazos;
+//    si B había perdido su acumulado por 3 rechazos en ese mismo pedido, se le devuelve.
+//  · Orden: si A rotó y B rota → intercambian posición; si solo A rotó → A vuelve
+//    justo delante de B; si solo B rota → B al final; si ninguno rota → sin movimiento.
+// Líneas antiguas sin datos previos: se asume que A rotó sin consumir acumulado (caso normal).
+function aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId) {
+  let arr = [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => ({ ...b }));
+  const ia = arr.findIndex((b) => b.id === erroneaId);
+  const ib = arr.findIndex((b) => b.id === correctaId);
+  if (ib < 0) return bateas;
+
+  const tieneDatos = linea.bateaId === erroneaId && linea.acumPrev !== undefined;
+  const rotaA = ia >= 0 && (tieneDatos ? !!linea.rota : true);
+  if (ia >= 0) {
+    const a = arr[ia];
+    arr[ia] = {
+      ...a,
+      viajesAcum: a.viajesAcum + (tieneDatos && linea.acumPrev > 0 ? 1 : 0),
+      rechazosAcum: tieneDatos ? linea.rechPrev : a.rechazosAcum,
+      mediaSalta: a.media ? (tieneDatos && linea.mediaSaltaPrev !== undefined ? linea.mediaSaltaPrev : false) : a.mediaSalta,
+    };
+  }
+
+  const b = arr[ib];
+  const rechB = (pedido.rechazadas || []).find((r) => r.bateaId === correctaId);
+  const baseAcum = rechB && rechB.perdioAcum ? rechB.acumPrev : b.viajesAcum;
+  const nuevoAcumB = Math.max(0, baseAcum - 1);
+  const rotaB = nuevoAcumB === 0;
+  arr[ib] = { ...b, viajesAcum: nuevoAcumB, rechazosAcum: 0, mediaSalta: b.media ? true : b.mediaSalta };
+
+  if (rotaA && rotaB) {
+    [arr[ia], arr[ib]] = [arr[ib], arr[ia]];
+  } else if (rotaA) {
+    const [a] = arr.splice(ia, 1);
+    arr.splice(arr.findIndex((x) => x.id === correctaId), 0, a);
+  } else if (rotaB) {
+    const [bb] = arr.splice(ib, 1);
+    arr.push(bb);
+  }
+  return recalc(arr);
 }
 
 // Cálculo automático de viajes acumulados al reabrir un polígono.
@@ -565,48 +731,25 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
 
   const confirmar = () => {
     if (!pedidoActivo) return;
-    let arr = bateas.map((b) => ({ ...b }));
-    const lineas = [];
-    const rotaIds = new Set();
-
-    pedidoActivo.asigs.forEach((a) => {
-      const idx = arr.findIndex((b) => b.id === a.bateaId);
-      if (idx < 0) return;
-      const b = arr[idx];
-
-      // Media batea en turno de salto: rota al final SIN servir y alterna su turno.
-      // (También si por lo que sea se marcó "sirve" estando en turno de salto.)
-      if (a.resultado === "salta" || (a.resultado === "sirve" && b.media && b.mediaSalta)) {
-        arr[idx] = { ...b, mediaSalta: false };
-        rotaIds.add(a.bateaId);
-        return;
-      }
-
-      if (a.resultado === "sirve") {
-        const nuevoAcum = Math.max(0, b.viajesAcum - 1);
-        // Si es media batea, tras servir pasa a "salta" para el próximo turno.
-        arr[idx] = { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0, mediaSalta: b.media ? true : b.mediaSalta };
-        lineas.push({ barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1 });
-        // Rota al final SOLO si no le queda cupo acumulado pendiente.
-        if (nuevoAcum === 0) rotaIds.add(a.bateaId);
-      } else {
-        let rech = b.rechazosAcum + 1;
-        let acum = b.viajesAcum;
-        if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
-        arr[idx] = { ...b, rechazosAcum: rech, viajesAcum: acum };
-      }
-    });
-
-    // Los que rotan van al final (preservando su orden relativo); los demás mantienen su sitio.
-    const quedan = arr.filter((b) => !rotaIds.has(b.id));
-    const alFinal = arr.filter((b) => rotaIds.has(b.id));
-    arr = recalc([...quedan, ...alFinal]);
+    const dec = {
+      s: pedidoActivo.asigs.filter((a) => a.resultado === "sirve").map((a) => a.bateaId),
+      j: pedidoActivo.asigs.filter((a) => a.resultado === "salta").map((a) => a.bateaId), // media batea que salta turno
+      r: pedidoActivo.asigs.filter((a) => a.resultado !== "sirve" && a.resultado !== "salta").map((a) => a.bateaId),
+    };
+    const { bateas: arr, info, rechazadas } = aplicarPedido(bateas, dec);
+    const lineas = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && info[a.bateaId]).map((a) => ({
+      barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1,
+      bateaId: a.bateaId, barcoId: a.barcoId, ...info[a.bateaId],
+    }));
 
     // Guarda el estado PREVIO para poder deshacer este pedido.
     if (pushUndo) pushUndo({ bateas, historial, label: `${pedidoActivo.fecha} · ${lineas.length} viaje(s)` });
 
     setBateas(arr);
-    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, ts: Date.now() }, ...h]);
+    setHistorial((h) => podarFotos([{
+      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, ts: Date.now(),
+      foto: fotoLista(bateas), dec, // para recalcular con exactitud si se corrige este pedido
+    }, ...h]));
     setPedidoActivo(null);
   };
 
@@ -629,7 +772,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
             <>
               <div style={{ borderTop: `1px solid ${C.border}`, margin: "16px 0 12px" }} />
               <Btn outline color={C.orange} onClick={onUndo} style={{ width: "100%" }}>
-                ↩ Deshacer último pedido ({undoStack[undoStack.length - 1].label})
+                ↩ Deshacer último cambio ({undoStack[undoStack.length - 1].label})
               </Btn>
               <div style={{ fontSize: 11, color: C.textDim, marginTop: 8, textAlign: "center" }}>
                 Revierte la lista y el historial al estado anterior. {undoStack.length} paso(s) disponible(s).
@@ -1102,10 +1245,83 @@ function TabExclusiones({ barcos, exclusiones, setExclusiones }) {
 }
 
 /* ── TAB HISTORIAL ─────────────────────────────────────────── */
-function TabHistorial({ historial }) {
+function ModalCorreccion({ pedido, lineaIdx, historial, bateas, barcos, poligonos, onConfirm, onCancel }) {
+  const linea = pedido.lineas[lineaIdx];
+  // Exacto si este pedido y todos los posteriores conservan su foto de la lista.
+  const posteriores = historial.filter((p) => p.ts > pedido.ts);
+  const exactoPosible = !!pedido.foto && posteriores.every((p) => p.foto && p.dec);
+  const nPost = posteriores.length;
+  const nombreBatea = (bt) => {
+    const b = barcos.find((x) => x.id === bt.barcoId);
+    const p = poligonos.find((x) => x.id === bt.poligonoId);
+    return `#${bt.posicion} · ${b?.nombre || "?"} · ${p?.nombre || "?"}`;
+  };
+  const ordenadas = [...bateas].sort((a, b) => a.posicion - b.posicion);
+  // Bateas candidatas a ser la registrada por error: la guardada en la línea o, en líneas antiguas, las del barco/polígono con ese nombre.
+  const candidatasErronea = linea.bateaId && bateas.some((b) => b.id === linea.bateaId)
+    ? bateas.filter((b) => b.id === linea.bateaId)
+    : ordenadas.filter((bt) => {
+      const b = barcos.find((x) => x.id === bt.barcoId);
+      const p = poligonos.find((x) => x.id === bt.poligonoId);
+      return b?.nombre === linea.barcoNombre && p?.nombre === linea.poligonoNombre;
+    });
+  const [erroneaId, setErroneaId] = useState(candidatasErronea.length === 1 ? candidatasErronea[0].id : "");
+  const [correctaId, setCorrectaId] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [autor, setAutor] = useState("");
+  const yaSirvieron = new Set(pedido.lineas.map((l) => l.bateaId).filter(Boolean));
+  const valido = correctaId && correctaId !== erroneaId && (candidatasErronea.length === 0 || erroneaId) && motivo.trim() && autor.trim();
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000a", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
+      <Card style={{ maxWidth: 480, width: "100%", maxHeight: "90vh", overflowY: "auto" }}>
+        <div className="cond" style={{ fontSize: 20, fontWeight: 800, color: C.orange, marginBottom: 6 }}>✎ Corregir viaje</div>
+        <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16 }}>
+          Pedido {pedido.fecha}{pedido.desc ? ` · ${pedido.desc}` : ""} — registrado a <strong style={{ color: C.text }}>{linea.barcoNombre}</strong> · {linea.poligonoNombre}
+        </div>
+
+        <Label>Batea registrada por error</Label>
+        {candidatasErronea.length === 0 ? (
+          <div style={{ fontSize: 12, color: C.textDim, marginBottom: 12 }}>La batea original ya no existe (barco dado de baja). Solo se ajustará la batea correcta.</div>
+        ) : (
+          <Sel value={erroneaId} onChange={(e) => setErroneaId(e.target.value)} style={{ marginBottom: 12 }}>
+            {candidatasErronea.length > 1 && <option value="">Seleccionar batea...</option>}
+            {candidatasErronea.map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
+          </Sel>
+        )}
+
+        <Label>Barco / batea que realmente sirvió</Label>
+        <Sel value={correctaId} onChange={(e) => setCorrectaId(e.target.value)} style={{ marginBottom: 12 }}>
+          <option value="">Seleccionar...</option>
+          {ordenadas.filter((bt) => bt.id !== erroneaId && !yaSirvieron.has(bt.id)).map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
+        </Sel>
+
+        <Label>Motivo de la corrección</Label>
+        <Input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej.: se anotó el barco de al lado" style={{ marginBottom: 12 }} />
+
+        <Label>Corregido por</Label>
+        <Input value={autor} onChange={(e) => setAutor(e.target.value)} placeholder="Nombre de quien corrige" style={{ marginBottom: 12 }} />
+
+        <div style={{ fontSize: 12, color: C.textDim, marginBottom: 16 }}>
+          {exactoPosible
+            ? <>Recálculo <strong style={{ color: C.green }}>exacto</strong>: se rehace la lista desde este pedido{nPost > 0 ? `, repitiendo los ${nPost} pedido(s) posteriores con sus mismas decisiones` : ""}.</>
+            : <>Recálculo <strong style={{ color: C.orange }}>aproximado</strong> (pedido sin foto guardada de la lista; solo se guardan los últimos {MAX_FOTOS}): se ajustan la batea errónea y la correcta sobre la lista actual. Revisa después sus posiciones en la pestaña Lista.</>}
+          {" "}El cambio queda registrado en el historial y se puede deshacer desde la pestaña Pedido.
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Btn onClick={() => onConfirm({ erroneaId, correctaId, motivo, autor })} color={C.orange} disabled={!valido} style={{ flex: 1 }}>Confirmar corrección</Btn>
+          <Btn outline onClick={onCancel}>Cancelar</Btn>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorregir }) {
   const [desde, setDesde] = useState("");
   const [hasta, setHasta] = useState("");
   const [vista, setVista] = useState("pedidos");
+  const [corrigiendo, setCorrigiendo] = useState(null); // { pedidoId, lineaIdx }
 
   const filtrado = useMemo(
     () => historial.filter((p) => {
@@ -1128,15 +1344,31 @@ function TabHistorial({ historial }) {
 
   const exportarExcel = () => {
     const wb = XLSX.utils.book_new();
-    const detalle = [["Fecha", "Descripción", "Barco", "Polígono", "Viajes"]];
-    filtrado.forEach((p) => p.lineas.forEach((l) => detalle.push([p.fecha, p.desc || "", l.barcoNombre, l.poligonoNombre || "", l.viajes])));
+    const detalle = [["Fecha", "Descripción", "Barco", "Polígono", "Viajes", "Corregido", "Barco original", "Motivo", "Corregido por", "Fecha corrección"]];
+    filtrado.forEach((p) => p.lineas.forEach((l) => {
+      const cs = l.correcciones || [];
+      const ult = cs[cs.length - 1];
+      detalle.push([p.fecha, p.desc || "", l.barcoNombre, l.poligonoNombre || "", l.viajes,
+        cs.length ? "Sí" : "", cs.length ? cs[0].deBarco : "", ult?.motivo || "", ult?.autor || "", ult?.fecha || ""]);
+    }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Historial");
+    if (correccionesFiltradas.length) {
+      const corr = [["Fecha corrección", "Fecha pedido", "Barco registrado", "Polígono registrado", "Barco correcto", "Polígono correcto", "Motivo", "Corregido por", "Recálculo"]];
+      correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.dePoligono || "", c.aBarco, c.aPoligono || "", c.motivo, c.autor, c.metodo || "aproximado"]));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
+    }
     const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
     resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_viajes_fabrica${sufijo}.xlsx`);
   };
+
+  const correccionesFiltradas = useMemo(
+    () => filtrado.flatMap((pedido) => pedido.lineas.flatMap((l) => (l.correcciones || []).map((c) => ({ pedido, c }))))
+      .sort((a, b) => b.c.ts - a.c.ts),
+    [filtrado]
+  );
 
   const totalViajes = filtrado.reduce((s, p) => s + p.lineas.reduce((ss, l) => ss + l.viajes, 0), 0);
 
@@ -1167,12 +1399,12 @@ function TabHistorial({ historial }) {
             <Input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} />
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            {["pedidos", "barcos"].map((v) => (
+            {["pedidos", "barcos", "correcciones"].map((v) => (
               <button key={v} onClick={() => setVista(v)} style={{
                 padding: "8px 14px", borderRadius: 8, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 700, fontFamily: "'Barlow', sans-serif",
                 background: vista === v ? C.blue : C.navy, color: vista === v ? "#fff" : C.textMid,
-              }}>{v === "pedidos" ? "Por pedido" : "Por barco"}</button>
+              }}>{v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : `Correcciones (${correccionesFiltradas.length})`}</button>
             ))}
           </div>
           {(desde || hasta) && <Btn small outline onClick={() => { setDesde(""); setHasta(""); }}>✕ Limpiar</Btn>}
@@ -1200,18 +1432,66 @@ function TabHistorial({ historial }) {
                   </span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {p.lineas.map((l, i) => (
-                    <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "6px 12px", borderRadius: 8, background: "#0a2010", fontSize: 13 }}>
-                      <span style={{ color: C.text }}>{l.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {l.poligonoNombre}</span></span>
-                      <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.viajes} viaje{l.viajes !== 1 ? "s" : ""}</span>
-                    </div>
-                  ))}
+                  {p.lineas.map((l, i) => {
+                    const cs = l.correcciones || [];
+                    return (
+                      <div key={i} style={{ padding: "6px 12px", borderRadius: 8, background: cs.length ? "#201505" : "#0a2010", border: cs.length ? `1px solid ${C.orange}50` : "1px solid transparent", fontSize: 13 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span style={{ color: C.text }}>
+                            {l.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {l.poligonoNombre}</span>
+                            {cs.length > 0 && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange, border: `1px solid ${C.orange}`, borderRadius: 10, padding: "1px 7px" }}>✎ CORREGIDO</span>}
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.viajes} viaje{l.viajes !== 1 ? "s" : ""}</span>
+                            {onCorregir && (
+                              <button className="no-print" disabled={bloqueado} onClick={() => setCorrigiendo({ pedidoId: p.id, lineaIdx: i })}
+                                title={bloqueado ? "Termina o cancela el pedido en curso para corregir" : "Corregir barco de este viaje"}
+                                style={{ background: "transparent", border: `1px solid ${C.border2}`, color: C.orange, borderRadius: 6, padding: "2px 8px", fontSize: 11, cursor: bloqueado ? "not-allowed" : "pointer", opacity: bloqueado ? 0.4 : 1 }}>✎ Corregir</button>
+                            )}
+                          </span>
+                        </div>
+                        {cs.map((c, k) => (
+                          <div key={k} style={{ fontSize: 11, color: C.textMid, marginTop: 4 }}>
+                            {c.fecha} · <span style={{ textDecoration: "line-through" }}>{c.deBarco}</span> → {c.aBarco} · «{c.motivo}» · por {c.autor}{c.metodo ? ` · recálculo ${c.metodo}` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
                 </div>
               </Card>
             );
           })}
         </div>
       )}
+
+      {vista === "correcciones" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {correccionesFiltradas.length === 0 && <div style={{ textAlign: "center", padding: 40, color: C.textDim }}>Sin correcciones en el periodo seleccionado</div>}
+          {correccionesFiltradas.map(({ pedido, c }, i) => (
+            <Card key={i} style={{ padding: "12px 16px", borderColor: `${C.orange}60` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <span style={{ textDecoration: "line-through", color: C.textMid }}>{c.deBarco}</span> → <strong>{c.aBarco}</strong>
+                  <span style={{ color: C.textDim, fontSize: 11 }}> · pedido {pedido.fecha}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: C.textDim }}>{c.fecha} · {c.autor}</span>
+              </div>
+              <div style={{ fontSize: 12, color: C.textMid, marginTop: 4 }}>«{c.motivo}»</div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {corrigiendo && (() => {
+        const pedido = historial.find((x) => x.id === corrigiendo.pedidoId);
+        if (!pedido) return null;
+        return (
+          <ModalCorreccion pedido={pedido} historial={historial} lineaIdx={corrigiendo.lineaIdx} bateas={bateas} barcos={barcos} poligonos={poligonos}
+            onCancel={() => setCorrigiendo(null)}
+            onConfirm={(datos) => { onCorregir(corrigiendo.pedidoId, corrigiendo.lineaIdx, datos); setCorrigiendo(null); }} />
+        );
+      })()}
 
       {vista === "barcos" && (
         <div style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${C.border}` }}>
@@ -1686,6 +1966,7 @@ export default function App() {
   const [loaded, setLoaded] = useState(false);
   const [offline, setOffline] = useState(false);
   const skipSave = useRef(false); // evita re-guardar justo después de cargar de Supabase
+  const recalculoEnviado = useRef(null); // último juego de fotos de recálculo guardado en Supabase
 
   // Aplica un estado completo recibido (de Supabase o de la caché local).
   const aplicarEstado = (s) => {
@@ -1707,6 +1988,14 @@ export default function App() {
         const remoto = await cargarEstado();
         if (cancelado) return;
         if (remoto && (remoto.poligonos || []).length > 0) {
+          // Fotos de la lista para corregir pedidos con recálculo exacto (solo oficina, migración 03).
+          const rec = await cargarRecalculo();
+          if (cancelado) return;
+          if (rec) {
+            const porId = new Map(rec.map((r) => [r.id, r.recalculo]));
+            remoto.historial = (remoto.historial || []).map((p) => (porId.has(p.id) ? { ...p, ...porId.get(p.id) } : p));
+            recalculoEnviado.current = JSON.stringify(paqueteRecalculo(remoto.historial));
+          }
           skipSave.current = true;
           aplicarEstado(remoto);
           setOffline(false);
@@ -1736,9 +2025,17 @@ export default function App() {
     if (skipSave.current) { skipSave.current = false; return; }
     if (role !== "oficinista") return;
     const t = setTimeout(() => {
-      guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial })
+      // Las fotos de recálculo no viajan en el estado (el servidor las ignora): van aparte, solo si cambian.
+      const historialLigero = historial.map(({ foto, dec, rechazadas, ...p }) => p);
+      guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial: historialLigero })
         .then(() => {
           setOffline(false);
+          // Después del estado (las filas del historial ya existen): fotos de recálculo, solo si cambiaron.
+          const paquete = paqueteRecalculo(historial);
+          const firma = JSON.stringify(paquete);
+          if (firma !== recalculoEnviado.current) {
+            guardarRecalculo(paquete).then((ok) => { if (ok) recalculoEnviado.current = firma; });
+          }
           if (barcos.some((b) => b.pin)) {
             skipSave.current = true;
             setBarcos((bs) => bs.map(({ pin, ...b }) => b));
@@ -1773,6 +2070,66 @@ export default function App() {
     setBateas(last.bateas);
     setHistorial(last.historial);
     setUndoStack((s) => s.slice(0, -1));
+  };
+
+  /* Corrección de un viaje registrado al barco equivocado (queda registrada en la línea) */
+  const corregirLinea = (pedidoId, lineaIdx, { erroneaId, correctaId, motivo, autor }) => {
+    const pedido = historial.find((p) => p.id === pedidoId);
+    const linea = pedido?.lineas[lineaIdx];
+    const bc = bateas.find((b) => b.id === correctaId);
+    if (!pedido || !linea || !bc || erroneaId === correctaId) return;
+    const barcoC = barcos.find((x) => x.id === bc.barcoId);
+    const polC = poligonos.find((x) => x.id === bc.poligonoId);
+
+    // 1) Recálculo exacto: se rehace la lista desde el pedido corregido (si hay fotos guardadas).
+    const idA = linea.bateaId || erroneaId;
+    const sinAB = (ids) => (ids || []).filter((id) => id !== idA && id !== correctaId);
+    const exacto = pedido.dec ? recalcularDesde(historial, bateas, pedidoId, {
+      s: [...sinAB(pedido.dec.s), correctaId], r: sinAB(pedido.dec.r), j: sinAB(pedido.dec.j),
+    }, { de: idA, a: correctaId }) : null;
+    if (exacto && exacto.error) {
+      const bt = bateas.find((x) => x.id === exacto.error);
+      const ped = historial.find((x) => x.id === exacto.pedidoId);
+      alert(`No se puede aplicar la corrección: ${barcos.find((x) => x.id === bt?.barcoId)?.nombre || "una batea"} ` +
+        `(media batea) estaría en turno de salto en el pedido del ${ped?.fecha} y no habría podido servir. Revisa los datos.`);
+      return;
+    }
+
+    pushUndo({ bateas, historial, label: `corrección ${pedido.fecha}` });
+
+    const registro = {
+      ts: Date.now(), fecha: hoy(), motivo: motivo.trim(), autor: autor.trim(),
+      deBarco: linea.barcoNombre, dePoligono: linea.poligonoNombre, deBateaId: erroneaId,
+      aBarco: barcoC?.nombre, aPoligono: polC?.nombre, aBateaId: correctaId,
+      metodo: exacto ? "exacto" : "aproximado",
+      ...(exacto ? { pedidosRecalculados: exacto.nPosteriores + 1 } : {}),
+    };
+    const nuevaLinea = {
+      ...linea,
+      barcoNombre: barcoC?.nombre, poligonoNombre: polC?.nombre, bateaId: correctaId, barcoId: bc.barcoId,
+      // Sin recálculo exacto, los datos previos dejan de aplicar (una segunda corrección será aproximada).
+      acumPrev: undefined, rechPrev: undefined, rota: undefined,
+      correcciones: [...(linea.correcciones || []), registro],
+    };
+
+    if (!exacto) {
+      // 2) Sin fotos (pedido antiguo): compensación aproximada sobre la lista actual.
+      setBateas(aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId));
+      setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
+        ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+      })));
+      return;
+    }
+
+    setBateas(exacto.bateas);
+    setHistorial((h) => h.map((p) => {
+      const act = exacto.actualizados[p.id];
+      if (!act) return p;
+      const lineas = p.lineas
+        .map((l, i) => (p.id === pedidoId && i === lineaIdx ? nuevaLinea : l))
+        .map((l) => (l.bateaId && act.info[l.bateaId] ? { ...l, ...act.info[l.bateaId] } : l));
+      return { ...p, lineas, foto: act.foto, dec: act.dec, rechazadas: act.rechazadas };
+    }));
   };
 
   // El login va PRIMERO: la pantalla de carga solo tiene sentido con sesión
@@ -1860,7 +2217,7 @@ export default function App() {
           {tab === "flota" && <TabFlota barcos={barcos} bateas={bateas} poligonos={poligonos} cierres={cierres} setBarcos={setBarcos} setBateas={setBateas} />}
           {tab === "cierres" && <TabCierres poligonos={poligonos} barcos={barcos} bateas={bateas} cierres={cierres} setCierres={setCierres} setBateas={setBateas} historial={historial} />}
           {tab === "exclusiones" && <TabExclusiones barcos={barcos} exclusiones={exclusiones} setExclusiones={setExclusiones} />}
-          {tab === "historial" && <TabHistorial historial={historial} />}
+          {tab === "historial" && <TabHistorial historial={historial} bateas={bateas} barcos={barcos} poligonos={poligonos} bloqueado={!!pedidoActivo} onCorregir={corregirLinea} />}
           {tab === "config" && <TabConfig barcos={barcos} setBarcos={setBarcos} poligonos={poligonos} setPoligonos={setPoligonos} bateas={bateas} setBateas={setBateas} setCierres={setCierres} setExclusiones={setExclusiones} />}
         </main>
       </div>
