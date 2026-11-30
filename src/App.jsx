@@ -1,7 +1,11 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import * as XLSX from "xlsx";
 import html2canvas from "html2canvas";
-import { syncAllData } from "./sync";
+import {
+  listarBarcos, entrarOficinista, entrarPatron, cerrarSesion,
+  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cambiarPassOficinista, cambiarPinBarco,
+  contarBarcosSinPin,
+} from "./supabaseClient";
 
 /* ═══════════════════════════════════════════════════════════════
    REPARTO DE VIAJES · FÁBRICA · MEJILLÓN
@@ -66,23 +70,31 @@ function viajesParaQueLeToque(batea, bateas, barcos, cierres, exclusiones) {
   return { reales, posibles };
 }
 
-// Aplica las decisiones de un pedido a la lista. dec = { s: [ids que sirven], r: [ids que rechazan] }.
+// Aplica las decisiones de un pedido a la lista.
+// dec = { s: [ids que sirven], r: [ids que rechazan], j: [medias bateas que saltan turno] }.
 // Devuelve la lista nueva, el estado previo de las servidas (info) y de las que rechazan (rechazadas).
 function aplicarPedido(bateas, dec) {
   let arr = [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => ({ ...b }));
-  const sirven = new Set(dec.s), rechazan = new Set(dec.r);
+  const sirven = new Set(dec.s), rechazan = new Set(dec.r), saltan = new Set(dec.j || []);
   const rotaIds = new Set();
   const info = {};
   const rechazadas = [];
   arr = arr.map((b) => {
+    // Media batea en turno de salto: rota al final SIN servir y alterna su turno.
+    // (También si se marcó "sirve" estando en turno de salto.)
+    if (saltan.has(b.id) || (sirven.has(b.id) && b.media && b.mediaSalta)) {
+      rotaIds.add(b.id);
+      return { ...b, mediaSalta: false };
+    }
     if (sirven.has(b.id)) {
       const nuevoAcum = Math.max(0, b.viajesAcum - 1);
-      info[b.id] = { acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0 };
+      info[b.id] = { acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0, mediaSaltaPrev: !!b.mediaSalta };
       // Rota al final SOLO si no le queda cupo acumulado pendiente.
       // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
       // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
       if (nuevoAcum === 0) rotaIds.add(b.id);
-      return { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0 };
+      // Si es media batea, tras servir pasa a "salta" para el próximo turno.
+      return { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0, mediaSalta: b.media ? true : b.mediaSalta };
     }
     if (rechazan.has(b.id)) {
       let rech = b.rechazosAcum + 1;
@@ -101,13 +113,20 @@ function aplicarPedido(bateas, dec) {
 // Solo se conserva en los últimos MAX_FOTOS pedidos (≈35 bytes por batea y pedido, solo en este equipo).
 const MAX_FOTOS = 30;
 const fotoLista = (bateas) =>
-  [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => [b.id, b.barcoId, b.poligonoId, b.viajesAcum, b.rechazosAcum]);
+  [...bateas].sort((a, b) => a.posicion - b.posicion)
+    .map((b) => [b.id, b.barcoId, b.poligonoId, b.viajesAcum, b.rechazosAcum, b.media ? 1 : 0, b.mediaSalta ? 1 : 0]);
 const desdeFoto = (foto) =>
-  foto.map(([id, barcoId, poligonoId, viajesAcum, rechazosAcum], i) => ({ id, barcoId, poligonoId, posicion: i + 1, viajesAcum, rechazosAcum }));
+  foto.map(([id, barcoId, poligonoId, viajesAcum, rechazosAcum, media, mediaSalta], i) =>
+    ({ id, barcoId, poligonoId, posicion: i + 1, viajesAcum, rechazosAcum, media: !!media, mediaSalta: !!mediaSalta }));
 const podarFotos = (historial) => {
   const recientes = new Set([...historial].sort((a, b) => b.ts - a.ts).slice(0, MAX_FOTOS).map((p) => p.id));
   return historial.map((p) => (recientes.has(p.id) || !p.foto ? p : { ...p, foto: undefined, dec: undefined }));
 };
+
+// Lo que se guarda en Supabase (columna historial.recalculo) para poder recalcular en cualquier equipo.
+const paqueteRecalculo = (historial) =>
+  historial.filter((p) => p.foto && p.dec)
+    .map((p) => ({ id: p.id, recalculo: { foto: p.foto, dec: p.dec, rechazadas: p.rechazadas || [] } }));
 
 // Lleva a `estado` los cambios hechos FUERA de los pedidos (flota, reaperturas de cierres, correcciones
 // aproximadas) que hay entre `esperado` (lo que dejó un pedido) y `real` (lo que había antes del siguiente).
@@ -117,8 +136,11 @@ function aplicarCambiosExternos(estado, esperado, real) {
   let arr = estado.filter((b) => !mEsp.has(b.id) || mReal.has(b.id)).map((b) => {
     const e = mEsp.get(b.id), r = mReal.get(b.id);
     if (!e || !r) return b;
+    // Media batea activada/desactivada en Flota entre pedidos: manda el valor real.
+    const mediaExterna = !!r.media !== !!e.media || !!r.mediaSalta !== !!e.mediaSalta;
     return {
       ...b, barcoId: r.barcoId, poligonoId: r.poligonoId,
+      ...(mediaExterna ? { media: !!r.media, mediaSalta: !!r.mediaSalta } : {}),
       viajesAcum: Math.max(0, b.viajesAcum + r.viajesAcum - e.viajesAcum),
       rechazosAcum: Math.max(0, b.rechazosAcum + r.rechazosAcum - e.rechazosAcum),
     };
@@ -136,8 +158,9 @@ function aplicarCambiosExternos(estado, esperado, real) {
 }
 
 // Recálculo EXACTO: rehace desde el pedido corregido todos los pedidos posteriores con sus mismas
-// decisiones, y conserva los cambios externos entre pedidos. Devuelve null si faltan fotos.
-function recalcularDesde(historial, bateasActuales, pedidoId, nuevaDec) {
+// decisiones, y conserva los cambios externos entre pedidos. Devuelve null si faltan fotos, o
+// { error } si con la corrección alguna batea que sirvió dejaría de poder servir (media batea en salto).
+function recalcularDesde(historial, bateasActuales, pedidoId, nuevaDec, cambio = {}) {
   const orden = [...historial].sort((a, b) => a.ts - b.ts);
   const k = orden.findIndex((p) => p.id === pedidoId);
   if (k < 0 || orden.slice(k).some((p) => !p.foto || !p.dec)) return null;
@@ -148,7 +171,13 @@ function recalcularDesde(historial, bateasActuales, pedidoId, nuevaDec) {
     const dec = j === k ? nuevaDec : p.dec;
     const fotoNueva = fotoLista(estado);
     const nuevo = aplicarPedido(estado, dec);
-    const esperado = aplicarPedido(desdeFoto(p.foto), p.dec).bateas;
+    const original = aplicarPedido(desdeFoto(p.foto), p.dec);
+    const esperado = original.bateas;
+    // Las que sirvieron de verdad tienen que seguir sirviendo en la repetición.
+    const debenServir = Object.keys(original.info).filter((id) => !(j === k && id === cambio.de));
+    if (j === k && cambio.a) debenServir.push(cambio.a);
+    const noSirve = debenServir.find((id) => !nuevo.info[id] && estado.some((b) => b.id === id));
+    if (noSirve) return { error: noSirve, pedidoId: p.id };
     const real = j + 1 < orden.length ? desdeFoto(orden[j + 1].foto) : bateasActuales;
     // Si entre pedidos alguien reordenó la lista a mano (corrección aproximada de un pedido viejo),
     // la repetición no es fiable: se renuncia al recálculo exacto.
@@ -184,6 +213,7 @@ function aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId) {
       ...a,
       viajesAcum: a.viajesAcum + (tieneDatos && linea.acumPrev > 0 ? 1 : 0),
       rechazosAcum: tieneDatos ? linea.rechPrev : a.rechazosAcum,
+      mediaSalta: a.media ? (tieneDatos && linea.mediaSaltaPrev !== undefined ? linea.mediaSaltaPrev : false) : a.mediaSalta,
     };
   }
 
@@ -192,7 +222,7 @@ function aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId) {
   const baseAcum = rechB && rechB.perdioAcum ? rechB.acumPrev : b.viajesAcum;
   const nuevoAcumB = Math.max(0, baseAcum - 1);
   const rotaB = nuevoAcumB === 0;
-  arr[ib] = { ...b, viajesAcum: nuevoAcumB, rechazosAcum: 0 };
+  arr[ib] = { ...b, viajesAcum: nuevoAcumB, rechazosAcum: 0, mediaSalta: b.media ? true : b.mediaSalta };
 
   if (rotaA && rotaB) {
     [arr[ia], arr[ib]] = [arr[ib], arr[ia]];
@@ -269,6 +299,7 @@ function initBateas() {
     DEMO_BATEAS_DEF.map((d) => ({
       id: uid(), barcoId: d.barcoId, poligonoId: d.poligonoId,
       posicion: 0, viajesAcum: 0, rechazosAcum: 0,
+      media: false, mediaSalta: false,
     }))
   );
 }
@@ -397,13 +428,19 @@ const AnchorLogo = ({ size = 32, op = 1 }) => (
 );
 
 /* ── EXPORTAR LISTA: HTML compartido para Imprimir/PDF e Imagen ── */
-function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImage) {
+// Estilos inline de tabla: la imagen (html2canvas) pierde el <style> del <head>
+const TD = "padding:8px 10px;border-bottom:1px solid #ddd;vertical-align:middle;";
+const TH = "background:#1a3a5c;color:#fff;padding:8px 10px;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;";
+
+// `bateas` = posiciones a pintar; `todas` = lista completa (para calcular los
+// viajes que faltan aunque se pinte solo una parte); `parte` = {i, n} o null.
+function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImage, todas = bateas, parte = null) {
   const filas = bateas.map((bt, i) => {
     const b = barcos.find((x) => x.id === bt.barcoId);
     const pol = poligonos.find((p) => p.id === bt.poligonoId);
     const enCierre = poligonoCerrado(bt.poligonoId, cierres);
     const excl = barcoExcluido(bt.barcoId, exclusiones);
-    const { reales, posibles } = viajesParaQueLeToque(bt, bateas, barcos, cierres, exclusiones);
+    const { reales, posibles } = viajesParaQueLeToque(bt, todas, barcos, cierres, exclusiones);
     const estado = enCierre ? "EN CIERRE" : excl ? "SIN PRODUCTO" : reales === 0 ? "¡LE TOCA!" : "En espera";
     const acum = bt.viajesAcum > 0 ? ` <small style="color:#a05a00">★ ${bt.viajesAcum} acum.</small>` : "";
     const faltanTxt = posibles !== reales
@@ -411,11 +448,11 @@ function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImag
       : `${reales}`;
     const bg = excl || enCierre ? "background:#efe9f7" : i % 2 === 1 ? "background:#f5f5f5" : "";
     return `<tr style="${bg}">
-      <td style="text-align:center;font-weight:700;font-size:15px">${bt.posicion}</td>
-      <td><strong>${b?.nombre ?? "—"}</strong>${acum}</td>
-      <td>${pol?.nombre ?? "—"}</td>
-      <td style="text-align:right;font-weight:700">${faltanTxt}</td>
-      <td>${estado}</td>
+      <td style="${TD}text-align:center;font-weight:700;font-size:15px">${bt.posicion}</td>
+      <td style="${TD}"><strong>${b?.nombre ?? "—"}</strong>${acum}</td>
+      <td style="${TD}">${pol?.nombre ?? "—"}</td>
+      <td style="${TD}text-align:right;font-weight:700">${faltanTxt}</td>
+      <td style="${TD}">${estado}</td>
     </tr>`;
   }).join("");
   return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
@@ -431,9 +468,9 @@ function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImag
       .leyenda { font-size:10px; color:#777; margin-top:12px; }
     </style></head><body id="cap">
     <h1>Lista de Reparto de Viajes</h1>
-    <p>Asociación de Productores de Mejillón &nbsp;·&nbsp; Fábrica &nbsp;·&nbsp; ${hoy()} &nbsp;·&nbsp; ${bateas.length} posiciones (1 batea = 1 viaje)</p>
-    <table>
-      <thead><tr><th class="c">#</th><th>Barco</th><th>Polígono</th><th class="r">Viajes para que le toque</th><th>Estado</th></tr></thead>
+    <p>Asociación de Productores de Mejillón &nbsp;·&nbsp; Fábrica &nbsp;·&nbsp; ${hoy()} &nbsp;·&nbsp; ${todas.length} posiciones (1 batea = 1 viaje)${parte ? ` &nbsp;·&nbsp; <strong>parte ${parte.i} de ${parte.n}</strong>` : ""}</p>
+    <table style="width:100%;border-collapse:collapse">
+      <thead><tr><th class="c" style="${TH}width:6%;text-align:center">#</th><th style="${TH}width:36%">Barco</th><th style="${TH}width:18%">Polígono</th><th class="r" style="${TH}width:20%;text-align:right">Viajes para que le toque</th><th style="${TH}width:20%;white-space:nowrap">Estado</th></tr></thead>
       <tbody>${filas}</tbody>
     </table>
     <div class="leyenda">Viajes para que le toque = nº de viajes que tienen que salir de las posiciones por delante. La cifra principal cuenta solo posiciones activas; (pos.) incluye polígonos cerrados y barcos sin producto por si se reactivan.</div>
@@ -447,43 +484,85 @@ function imprimirLista(...args) {
   else alert("El navegador bloqueó la ventana emergente. Permite las ventanas emergentes para imprimir/guardar PDF.");
 }
 
-async function descargarImagen(...args) {
-  const html = buildListaHTML(...args, true);
-  const cont = document.createElement("div");
-  cont.style.cssText = "position:fixed;left:-9999px;top:0;";
-  cont.innerHTML = html.replace(/<!DOCTYPE[\s\S]*?<body id="cap">/, '<div id="cap" style="width:720px;padding:24px;background:#fff;font-family:Arial,sans-serif;font-size:13px;color:#000">').replace("</body></html>", "</div>");
-  document.body.appendChild(cont);
+// Filas por imagen: WhatsApp reduce las fotos muy altas y la letra queda
+// borrosa, así que la lista se reparte en varias imágenes más bajas.
+const FILAS_POR_IMAGEN = 20;
+
+async function descargarImagen(bateas, barcos, poligonos, cierres, exclusiones) {
+  // Partes de tamaño parecido (57 filas → 19 + 19 + 19)
+  const n = Math.max(1, Math.ceil(bateas.length / FILAS_POR_IMAGEN));
+  const porParte = Math.ceil(bateas.length / n) || 1;
   try {
-    const node = cont.querySelector("#cap");
-    const canvas = await html2canvas(node, { scale: 2, backgroundColor: "#fff" });
-    const link = document.createElement("a");
-    link.download = `lista_reparto_viajes_${hoy()}.png`;
-    link.href = canvas.toDataURL("image/png");
-    link.click();
+    for (let i = 0; i < n; i++) {
+      const trozo = bateas.slice(i * porParte, (i + 1) * porParte);
+      const parte = n > 1 ? { i: i + 1, n } : null;
+      const html = buildListaHTML(trozo, barcos, poligonos, cierres, exclusiones, true, bateas, parte);
+      const cont = document.createElement("div");
+      cont.style.cssText = "position:fixed;left:-9999px;top:0;";
+      cont.innerHTML = html.replace(/<!DOCTYPE[\s\S]*?<body id="cap">/, '<div id="cap" style="width:720px;padding:24px;background:#fff;font-family:Arial,sans-serif;font-size:13px;color:#000">').replace("</body></html>", "</div>");
+      document.body.appendChild(cont);
+      try {
+        const canvas = await html2canvas(cont.querySelector("#cap"), { scale: 2, backgroundColor: "#fff" });
+        const link = document.createElement("a");
+        link.download = `lista_reparto_viajes_${hoy()}${parte ? `_parte${parte.i}de${n}` : ""}.png`;
+        link.href = canvas.toDataURL("image/png");
+        link.click();
+      } finally {
+        document.body.removeChild(cont);
+      }
+      // Pausa entre descargas para que el navegador no bloquee las siguientes
+      if (i < n - 1) await new Promise((r) => setTimeout(r, 600));
+    }
   } catch (e) {
     alert("No se pudo generar la imagen. Usa el botón Imprimir y guarda como PDF.");
-  } finally {
-    document.body.removeChild(cont);
   }
 }
 
 /* ── PANTALLA DE LOGIN ─────────────────────────────────────── */
-function LoginScreen({ barcos, onLoginOficinista, onLoginPatron, oficinistaPass }) {
+function LoginScreen({ onLoginOficinista, onLoginPatron }) {
   const [modo, setModo] = useState(null);
   const [pass, setPass] = useState("");
   const [barcoId, setBarcoId] = useState("");
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
+  const [cargando, setCargando] = useState(false);
+  // La lista de barcos se pide al servidor solo cuando hace falta el
+  // desplegable, y trae únicamente id y nombre: ningún PIN sale de allí.
+  const [listaBarcos, setListaBarcos] = useState(null);
 
-  const loginOficinista = () => {
-    if (pass === oficinistaPass) { setError(""); onLoginOficinista(); }
-    else setError("Contraseña incorrecta");
+  useEffect(() => {
+    if (modo !== "patron" || listaBarcos) return;
+    let vivo = true;
+    listarBarcos()
+      .then((bs) => { if (vivo) setListaBarcos(bs); })
+      .catch(() => { if (vivo) { setListaBarcos([]); setError("Sin conexión con el servidor."); } });
+    return () => { vivo = false; };
+  }, [modo, listaBarcos]);
+
+  const loginOficinista = async () => {
+    setCargando(true); setError("");
+    try {
+      if (await entrarOficinista(pass)) onLoginOficinista();
+      else setError("Contraseña incorrecta");
+    } catch (_) {
+      setError("Sin conexión con el servidor. Revisa tu internet.");
+    } finally {
+      setCargando(false);
+    }
   };
-  const loginPatron = () => {
-    const b = barcos.find((x) => x.id === barcoId);
-    if (!b) { setError("Selecciona un barco"); return; }
-    if (pin === b.pin) { setError(""); onLoginPatron(barcoId); }
-    else setError("PIN incorrecto");
+
+  const loginPatron = async () => {
+    if (!barcoId) { setError("Selecciona un barco"); return; }
+    setCargando(true); setError("");
+    try {
+      const b = await entrarPatron(barcoId, pin);
+      if (b) onLoginPatron(b.id);
+      else setError("PIN incorrecto");
+    } catch (_) {
+      setError("Sin conexión con el servidor. Revisa tu internet.");
+    } finally {
+      setCargando(false);
+    }
   };
 
   return (
@@ -518,10 +597,9 @@ function LoginScreen({ barcos, onLoginOficinista, onLoginPatron, oficinistaPass 
           <Label>Contraseña</Label>
           <Input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="••••••" style={{ marginBottom: 16 }} onKeyDown={(e) => e.key === "Enter" && loginOficinista()} />
           <div style={{ display: "flex", gap: 8 }}>
-            <Btn onClick={loginOficinista} color={C.blue} style={{ flex: 1 }}>Entrar</Btn>
+            <Btn onClick={loginOficinista} color={C.blue} style={{ flex: 1 }} disabled={cargando}>{cargando ? "Comprobando…" : "Entrar"}</Btn>
             <Btn outline onClick={() => { setModo(null); setError(""); }}>Volver</Btn>
           </div>
-          <div style={{ fontSize: 11, color: C.textDim, marginTop: 12, textAlign: "center" }}>Demo: contraseña <span className="mono">admin</span></div>
         </Card>
       )}
 
@@ -530,14 +608,14 @@ function LoginScreen({ barcos, onLoginOficinista, onLoginPatron, oficinistaPass 
           <div className="cond" style={{ fontSize: 18, fontWeight: 700, color: C.text, marginBottom: 16 }}>⚓ Acceso Socio / Patrón</div>
           {error && <div style={{ fontSize: 12, color: C.red, background: "#1f0808", borderRadius: 8, padding: "8px 12px", marginBottom: 12 }}>{error}</div>}
           <Label>Tu barco</Label>
-          <Sel value={barcoId} onChange={(e) => setBarcoId(e.target.value)} style={{ marginBottom: 12 }}>
-            <option value="">Seleccionar barco...</option>
-            {barcos.filter((b) => b.activo).map((b) => <option key={b.id} value={b.id}>{b.nombre}</option>)}
+          <Sel value={barcoId} onChange={(e) => setBarcoId(e.target.value)} style={{ marginBottom: 12 }} disabled={!listaBarcos}>
+            <option value="">{listaBarcos ? "Seleccionar barco..." : "Cargando barcos…"}</option>
+            {(listaBarcos || []).map((b) => <option key={b.id} value={b.id}>{b.nombre}</option>)}
           </Sel>
           <Label>PIN (4 dígitos)</Label>
           <Input type="password" maxLength={4} value={pin} onChange={(e) => setPin(e.target.value)} placeholder="••••" style={{ marginBottom: 16 }} onKeyDown={(e) => e.key === "Enter" && loginPatron()} />
           <div style={{ display: "flex", gap: 8 }}>
-            <Btn onClick={loginPatron} color={C.accent} style={{ flex: 1, color: "#000" }}>Entrar</Btn>
+            <Btn onClick={loginPatron} color={C.accent} style={{ flex: 1, color: "#000" }} disabled={cargando}>{cargando ? "Comprobando…" : "Entrar"}</Btn>
             <Btn outline onClick={() => { setModo(null); setError(""); }}>Volver</Btn>
           </div>
         </Card>
@@ -560,7 +638,10 @@ function TabLista({ bateas, barcos, poligonos, cierres, exclusiones }) {
       pos: <span className="mono cond" style={{ fontSize: 18, fontWeight: 800, color: enCierre ? C.red : excl ? C.textDim : reales === 0 ? C.accentL : C.blue }}>{bt.posicion}</span>,
       barco: (
         <div>
-          <div style={{ fontWeight: 600, color: excl || enCierre ? C.textMid : C.text }}>{b?.nombre}</div>
+          <div style={{ fontWeight: 600, color: excl || enCierre ? C.textMid : C.text }}>
+            {b?.nombre}
+            {bt.media && <span style={{ marginLeft: 6, fontSize: 10, color: C.violet, fontWeight: 800 }} title="Media batea: sirve una vez de cada dos">½{bt.mediaSalta ? " salta" : ""}</span>}
+          </div>
           {bt.viajesAcum > 0 && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ {bt.viajesAcum} viaje(s) acumulado(s)</span>}
         </div>
       ),
@@ -629,7 +710,10 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         const { reales } = viajesParaQueLeToque(bt, bateas, barcos, cierres, exclusiones);
         return {
           bateaId: bt.id, barcoId: bt.barcoId, barcoNombre: b?.nombre, poligonoNombre: pol?.nombre,
-          posicion: bt.posicion, viajesAcum: bt.viajesAcum, faltan: reales, resultado: "rechaza",
+          posicion: bt.posicion, viajesAcum: bt.viajesAcum, faltan: reales,
+          media: !!bt.media, mediaSalta: !!bt.mediaSalta,
+          // Una media batea en turno de salto no sirve: por defecto "salta".
+          resultado: bt.media && bt.mediaSalta ? "salta" : "rechaza",
         };
       }),
     });
@@ -638,13 +722,19 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
   const upd = (bateaId, resultado) =>
     setPedidoActivo((p) => ({ ...p, asigs: p.asigs.map((a) => (a.bateaId === bateaId ? { ...a, resultado } : a)) }));
   const todas = (resultado) =>
-    setPedidoActivo((p) => ({ ...p, asigs: p.asigs.map((a) => ({ ...a, resultado })) }));
+    setPedidoActivo((p) => ({
+      ...p,
+      asigs: p.asigs.map((a) =>
+        a.media && a.mediaSalta ? { ...a, resultado: resultado === "sirve" ? "salta" : resultado } : { ...a, resultado }
+      ),
+    }));
 
   const confirmar = () => {
     if (!pedidoActivo) return;
     const dec = {
       s: pedidoActivo.asigs.filter((a) => a.resultado === "sirve").map((a) => a.bateaId),
-      r: pedidoActivo.asigs.filter((a) => a.resultado !== "sirve").map((a) => a.bateaId),
+      j: pedidoActivo.asigs.filter((a) => a.resultado === "salta").map((a) => a.bateaId), // media batea que salta turno
+      r: pedidoActivo.asigs.filter((a) => a.resultado !== "sirve" && a.resultado !== "salta").map((a) => a.bateaId),
     };
     const { bateas: arr, info, rechazadas } = aplicarPedido(bateas, dec);
     const lineas = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && info[a.bateaId]).map((a) => ({
@@ -694,8 +784,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     );
   }
 
-  const nSirven = pedidoActivo.asigs.filter((a) => a.resultado === "sirve").length;
-  const nRechazan = pedidoActivo.asigs.length - nSirven;
+  const nSirven = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && !(a.media && a.mediaSalta)).length;
+  const nSalta = pedidoActivo.asigs.filter((a) => a.resultado === "salta").length;
+  const nRechazan = pedidoActivo.asigs.filter((a) => a.resultado === "rechaza").length;
 
   return (
     <div className="fade-in">
@@ -723,7 +814,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
           </thead>
           <tbody>
             {pedidoActivo.asigs.map((a, i) => {
-              const rowBg = a.resultado === "sirve" ? "#0d2b1a" : a.resultado === "rechaza" ? "#1f1010" : i % 2 === 0 ? C.surface : C.bg;
+              const rowBg = a.resultado === "sirve" ? "#0d2b1a" : a.resultado === "salta" ? "#180d2e" : a.resultado === "rechaza" ? "#1f1010" : i % 2 === 0 ? C.surface : C.bg;
               return (
                 <tr key={a.bateaId} style={{ background: rowBg, borderBottom: `1px solid ${C.border}` }}>
                   <td style={{ padding: "10px 14px" }}>
@@ -736,13 +827,14 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
                       ? <span style={{ color: C.green, fontWeight: 700 }}>¡Le toca!</span>
                       : <span style={{ color: C.textDim }}>Faltan {a.faltan}</span>}
                     {a.viajesAcum > 0 && <span style={{ marginLeft: 6, color: C.accent }}>★ {a.viajesAcum} acum.</span>}
+                    {a.media && <span style={{ marginLeft: 6, color: C.violet, fontWeight: 700 }}>½{a.mediaSalta ? " salta turno" : " media"}</span>}
                   </td>
                   <td style={{ padding: "10px 14px" }}>
                     <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                      {[
-                        { r: "sirve", label: "SIRVE", col: C.green },
-                        { r: "rechaza", label: "RECHAZA", col: C.red },
-                      ].map(({ r, label, col }) => (
+                      {(a.media && a.mediaSalta
+                        ? [{ r: "salta", label: "½ SALTA", col: C.violet }, { r: "rechaza", label: "RECHAZA", col: C.red }]
+                        : [{ r: "sirve", label: "SIRVE", col: C.green }, { r: "rechaza", label: "RECHAZA", col: C.red }]
+                      ).map(({ r, label, col }) => (
                         <button key={r} onClick={() => upd(a.bateaId, r)}
                           style={{ padding: "6px 14px", borderRadius: 8, border: "none",
                             background: a.resultado === r ? col : C.navy,
@@ -759,11 +851,12 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
       </div>
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <Btn outline onClick={() => setPedidoActivo(null)}>Cancelar</Btn>
-        <Btn onClick={confirmar} color={C.green} disabled={nSirven === 0}>✓ Confirmar pedido</Btn>
+        <Btn onClick={confirmar} color={C.green} disabled={nSirven === 0 && nSalta === 0}>✓ Confirmar pedido</Btn>
         <span className="mono" style={{ fontSize: 13, color: C.textMid }}>
           <strong style={{ color: C.green }}>{nSirven}</strong> sirven · <strong style={{ color: C.red }}>{nRechazan}</strong> rechazan
+          {nSalta > 0 && <> · <strong style={{ color: C.violet }}>{nSalta}</strong> ½ saltan</>}
         </span>
-        {nSirven === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Sin viajes (todas rechazaron).</span>}
+        {nSirven === 0 && nSalta === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Sin viajes (todas rechazaron).</span>}
       </div>
     </div>
   );
@@ -775,6 +868,13 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
   const [show, setShow] = useState(false);
   const [err, setErr] = useState("");
   const [confirmDel, setConfirmDel] = useState(null);
+  const [editingBarco, setEditingBarco] = useState(null); // { id, nombre }
+
+  const renombrarBarco = () => {
+    if (!editingBarco?.nombre.trim()) return;
+    setBarcos((bs) => bs.map((b) => b.id === editingBarco.id ? { ...b, nombre: editingBarco.nombre.trim() } : b));
+    setEditingBarco(null);
+  };
 
   const add = () => {
     const n = parseInt(form.nBateas);
@@ -785,7 +885,7 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
     setBarcos((x) => [...x, nb]);
     setBateas((bs) => recalc([
       ...bs,
-      ...Array.from({ length: n }, () => ({ id: uid(), barcoId: nb.id, poligonoId: form.poligonoId, posicion: 0, viajesAcum: 0, rechazosAcum: 0 })),
+      ...Array.from({ length: n }, () => ({ id: uid(), barcoId: nb.id, poligonoId: form.poligonoId, posicion: 0, viajesAcum: 0, rechazosAcum: 0, media: false, mediaSalta: false })),
     ]));
     setForm({ nombre: "", pin: "", poligonoId: "", nBateas: "1" }); setShow(false); setErr("");
   };
@@ -794,10 +894,14 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
     setBateas((bs) => bs.map((b) => (b.id === bateaId ? { ...b, poligonoId } : b)));
 
   const addBatea = (barcoId, poligonoId) =>
-    setBateas((bs) => recalc([...bs, { id: uid(), barcoId, poligonoId, posicion: 0, viajesAcum: 0, rechazosAcum: 0 }]));
+    setBateas((bs) => recalc([...bs, { id: uid(), barcoId, poligonoId, posicion: 0, viajesAcum: 0, rechazosAcum: 0, media: false, mediaSalta: false }]));
 
   const delBatea = (bateaId) =>
     setBateas((bs) => recalc(bs.filter((b) => b.id !== bateaId)));
+
+  // Marca/desmarca una batea como "media batea" (sirve una vez de cada dos).
+  const toggleMedia = (bateaId) =>
+    setBateas((bs) => bs.map((b) => (b.id === bateaId ? { ...b, media: !b.media, mediaSalta: false } : b)));
 
   const borrarBarco = (barcoId) => {
     setBarcos((bs) => bs.filter((b) => b.id !== barcoId));
@@ -823,11 +927,31 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
         </div>
       )}
 
+      {editingBarco && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100, padding: 20 }}>
+          <Card style={{ maxWidth: 380, width: "100%", boxShadow: "0 24px 64px #000a" }}>
+            <div className="cond" style={{ fontSize: 20, fontWeight: 800, color: C.blue, marginBottom: 12 }}>✏ Renombrar barco</div>
+            <Label>Nuevo nombre</Label>
+            <Input
+              value={editingBarco.nombre}
+              onChange={(e) => setEditingBarco((x) => ({ ...x, nombre: e.target.value }))}
+              onKeyDown={(e) => { if (e.key === "Enter") renombrarBarco(); if (e.key === "Escape") setEditingBarco(null); }}
+              autoFocus
+              style={{ marginBottom: 16 }}
+            />
+            <div style={{ display: "flex", gap: 10 }}>
+              <Btn onClick={renombrarBarco} color={C.blue} style={{ flex: 1 }}>Guardar</Btn>
+              <Btn outline onClick={() => setEditingBarco(null)}>Cancelar</Btn>
+            </div>
+          </Card>
+        </div>
+      )}
+
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
         <SectionTitle style={{ marginBottom: 0 }}>🚢 Flota</SectionTitle>
         <Btn onClick={() => setShow(!show)} color={C.blue}>+ Añadir barco</Btn>
       </div>
-      <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16 }}>Barcos y sus bateas por polígono. Se crean todas las bateas en el polígono elegido; luego puedes cambiar el polígono de cada una.</div>
+      <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16 }}>Barcos y sus bateas por polígono. Se crean todas las bateas en el polígono elegido; luego puedes cambiar el polígono de cada una. El botón <strong style={{ color: C.violet }}>½</strong> marca una <strong>media batea</strong>: sirve una vez y a la siguiente salta al final sin servir (alterna).</div>
 
       {show && (
         <Card style={{ maxWidth: 440, marginBottom: 20 }}>
@@ -865,11 +989,14 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   <span className="cond" style={{ fontSize: 18, fontWeight: 700, color: C.text }}>{b.nombre}</span>
-                  <span className="mono" style={{ fontSize: 11, color: C.textDim, background: C.navy, padding: "2px 8px", borderRadius: 6 }}>PIN {b.pin}</span>
+                  {b.tienePin || b.pin
+                    ? <span className="mono" style={{ fontSize: 11, color: C.textDim, background: C.navy, padding: "2px 8px", borderRadius: 6 }}>PIN ✓</span>
+                    : <span className="mono" style={{ fontSize: 11, color: C.red, background: "#1f0808", padding: "2px 8px", borderRadius: 6 }}>SIN PIN</span>}
                   <span style={{ fontSize: 11, color: C.textMid }}>{bs.length} batea(s)</span>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <Btn small outline color={C.blue} onClick={() => addBatea(b.id, poligonos[0]?.id)}>+ Batea</Btn>
+                  <Btn small outline color={C.accent} onClick={() => setEditingBarco({ id: b.id, nombre: b.nombre })}>✏ Renombrar</Btn>
                   <Btn small outline color={C.red} onClick={() => setConfirmDel(b.id)}>Dar de baja</Btn>
                 </div>
               </div>
@@ -884,6 +1011,8 @@ function TabFlota({ barcos, bateas, poligonos, cierres, setBarcos, setBateas }) 
                       </Sel>
                       {enCierre && <span style={{ fontSize: 10, color: C.red, fontWeight: 700 }}>🔒 en cierre</span>}
                       {bt.viajesAcum > 0 && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ {bt.viajesAcum}</span>}
+                      <button onClick={() => toggleMedia(bt.id)} title="Media batea: sirve una vez de cada dos vueltas"
+                        style={{ background: bt.media ? C.violet : "transparent", color: bt.media ? "#fff" : C.textDim, border: `1px solid ${bt.media ? C.violet : C.border2}`, borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 800, padding: "2px 8px", lineHeight: 1.4 }}>½</button>
                       {bs.length > 1 && (
                         <button onClick={() => delBatea(bt.id)} title="Eliminar batea"
                           style={{ background: "transparent", border: "none", color: C.red, cursor: "pointer", fontSize: 14, padding: "0 4px" }}>✕</button>
@@ -1472,25 +1601,255 @@ function VistaSocio({ barcos, bateas, poligonos, cierres, exclusiones, barcoId }
   );
 }
 
+/* ── IMPORTAR FLOTA DESDE EXCEL / CSV ──────────────────────── */
+// Cada fila del Excel = una batea = una posición de la lista. Columnas
+// reconocidas (cabecera, sin distinguir mayúsculas/acentos): Barco y Polígono
+// (obligatorias), Orden y PIN (opcionales). Reutiliza SheetJS (ya es dependencia).
+const normHdr = (s) =>
+  String(s ?? "").trim().toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+const ALIAS_IMP = {
+  orden: ["orden", "posicion", "pos", "n", "no", "numero", "#"],
+  barco: ["barco", "embarcacion", "buque", "nombre"],
+  poligono: ["poligono", "pol", "zona"],
+  pin: ["pin", "clave", "codigo"],
+};
+function clasifHdr(celda) {
+  const n = normHdr(celda);
+  for (const [k, al] of Object.entries(ALIAS_IMP)) if (al.includes(n)) return k;
+  return null;
+}
+function interpretarFlotaImport(matriz) {
+  let hi = -1, mapa = {};
+  for (let i = 0; i < matriz.length; i++) {
+    const m = {};
+    (matriz[i] || []).forEach((celda, col) => {
+      const k = clasifHdr(celda);
+      if (k && !(k in m)) m[k] = col;
+    });
+    if ("barco" in m && "poligono" in m) { hi = i; mapa = m; break; }
+  }
+  if (hi < 0)
+    return { ok: false, error: "No se encontraron las columnas obligatorias «Barco» y «Polígono» en la fila de cabecera." };
+  const registros = [], errores = [];
+  const hayOrden = mapa.orden != null;
+  for (let i = hi + 1; i < matriz.length; i++) {
+    const fila = matriz[i] || [];
+    const barco = String(fila[mapa.barco] ?? "").trim();
+    const poligono = String(fila[mapa.poligono] ?? "").trim();
+    if (!barco && !poligono) continue;
+    if (!barco || !poligono) { errores.push(`Fila ${i + 1}: falta ${!barco ? "barco" : "polígono"}.`); continue; }
+    const pin = mapa.pin != null ? String(fila[mapa.pin] ?? "").replace(/\D/g, "").slice(0, 4) : "";
+    let orden = null;
+    if (hayOrden) { const v = parseInt(String(fila[mapa.orden] ?? "").trim(), 10); orden = Number.isFinite(v) ? v : null; }
+    registros.push({ orden, barco, poligono, pin });
+  }
+  if (!registros.length) return { ok: false, error: "No hay filas de datos para importar." };
+  if (hayOrden && registros.every((r) => r.orden != null)) {
+    const ord = registros.map((r, i) => ({ r, i })).sort((a, b) => a.r.orden - b.r.orden || a.i - b.i).map((x) => x.r);
+    registros.length = 0; registros.push(...ord);
+  }
+  const nb = new Set(registros.map((r) => normHdr(r.barco)));
+  const np = new Set(registros.map((r) => normHdr(r.poligono)));
+  return { ok: true, registros, errores, resumen: { barcos: nb.size, poligonos: np.size, bateas: registros.length } };
+}
+function construirFlotaImport(registros) {
+  const polMap = new Map(), poligonos = [];
+  const barcoMap = new Map(), barcos = [];
+  const bateas = [];
+  for (const r of registros) {
+    const kp = normHdr(r.poligono);
+    let pol = polMap.get(kp);
+    if (!pol) { pol = { id: uid(), nombre: r.poligono.trim() }; polMap.set(kp, pol); poligonos.push(pol); }
+    const kb = normHdr(r.barco);
+    let barco = barcoMap.get(kb);
+    if (!barco) {
+      barco = { id: uid(), nombre: r.barco.trim(), activo: true };
+      if (r.pin) barco.pin = r.pin;   // se cifra en el servidor al guardar
+      barcoMap.set(kb, barco); barcos.push(barco);
+    } else if (!barco.pin && r.pin) barco.pin = r.pin;
+    bateas.push({ id: uid(), barcoId: barco.id, poligonoId: pol.id, posicion: 0, viajesAcum: 0, rechazosAcum: 0, media: false, mediaSalta: false });
+  }
+  return { poligonos, barcos, bateas: recalc(bateas) };
+}
+
+function ImportarFlotaCard({ onAplicar }) {
+  const [error, setError] = useState("");
+  const [datos, setDatos] = useState(null);
+  const [hecho, setHecho] = useState(false);
+  const [leyendo, setLeyendo] = useState(false);
+
+  const onArchivo = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setLeyendo(true); setError(""); setDatos(null); setHecho(false);
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf);
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const matriz = XLSX.utils.sheet_to_json(ws, { header: 1, blankrows: false, defval: "" });
+      const res = interpretarFlotaImport(matriz);
+      if (!res.ok) setError(res.error); else setDatos(res);
+    } catch (_) {
+      setError("No se pudo leer el archivo. Debe ser un Excel (.xlsx) o CSV válido.");
+    } finally { setLeyendo(false); e.target.value = ""; }
+  };
+
+  const confirmar = () => {
+    if (!datos) return;
+    if (!window.confirm("Esto REEMPLAZA la flota, los polígonos y el orden de la lista, y borra los cierres y exclusiones activos. El historial y la contraseña se conservan. ¿Continuar?")) return;
+    onAplicar(datos.registros);
+    setDatos(null); setHecho(true);
+    setTimeout(() => setHecho(false), 5000);
+  };
+
+  const plantilla = () => {
+    const wb = XLSX.utils.book_new();
+    const aoa = [
+      ["Orden", "Barco", "Poligono", "PIN"],
+      [1, "Rías Baixas", "Polígono A — Vilagarcía", "1111"],
+      [2, "A Marola", "Polígono A — Vilagarcía", "2222"],
+      [3, "Corrubedo", "Polígono B — O Grove", "3333"],
+      [4, "Rías Baixas", "Polígono B — O Grove", "1111"],
+      [5, "Ondina", "Polígono C — Cambados", "4444"],
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), "Flota");
+    XLSX.writeFile(wb, "plantilla_flota.xlsx");
+  };
+
+  return (
+    <Card style={{ gridColumn: "1 / -1", borderColor: `${C.violet}40` }}>
+      <div className="cond" style={{ fontSize: 16, fontWeight: 700, color: C.text, marginBottom: 6 }}>📥 Importar flota desde Excel</div>
+      <div style={{ fontSize: 13, color: C.textMid, marginBottom: 14, maxWidth: 640 }}>
+        Cada fila es una <strong>batea</strong> = una posición de la lista. Columnas: <span className="mono" style={{ color: C.text }}>Barco</span> y <span className="mono" style={{ color: C.text }}>Polígono</span> (obligatorias), <span className="mono" style={{ color: C.text }}>Orden</span> y <span className="mono" style={{ color: C.text }}>PIN</span> (opcionales). Acepta .xlsx y .csv.
+      </div>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+        <label style={{ display: "inline-block" }}>
+          <span style={{ background: C.blue, color: "#fff", padding: "8px 18px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer", display: "inline-block" }}>
+            {leyendo ? "Leyendo…" : "Elegir archivo…"}
+          </span>
+          <input type="file" accept=".xlsx,.xls,.csv" onChange={onArchivo} style={{ display: "none" }} />
+        </label>
+        <Btn outline onClick={plantilla}>⬇ Descargar plantilla</Btn>
+      </div>
+
+      {error && <div style={{ fontSize: 13, color: C.red, background: "#1f0808", borderRadius: 8, padding: "10px 14px", marginTop: 14 }}>⚠ {error}</div>}
+      {hecho && <div style={{ fontSize: 13, color: C.green, background: "#0a2010", borderRadius: 8, padding: "10px 14px", marginTop: 14 }}>✓ Flota importada correctamente.</div>}
+
+      {datos && (
+        <div style={{ marginTop: 16 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            {[
+              [`${datos.resumen.barcos}`, "barcos"],
+              [`${datos.resumen.poligonos}`, "polígonos"],
+              [`${datos.resumen.bateas}`, "bateas / posiciones"],
+            ].map(([n, t]) => (
+              <span key={t} className="mono" style={{ fontSize: 12, color: C.text, background: C.navy, border: `1px solid ${C.border2}`, padding: "4px 12px", borderRadius: 20 }}>
+                <strong style={{ color: C.accent }}>{n}</strong> {t}
+              </span>
+            ))}
+          </div>
+
+          {datos.errores?.length > 0 && (
+            <div style={{ fontSize: 12, color: C.accentL, background: "#1a1400", border: `1px solid ${C.accent}40`, borderRadius: 8, padding: "10px 14px", marginBottom: 12 }}>
+              {datos.errores.length} fila(s) omitida(s): {datos.errores.slice(0, 4).join(" ")} {datos.errores.length > 4 ? "…" : ""}
+            </div>
+          )}
+
+          <div style={{ overflowX: "auto", borderRadius: 10, border: `1px solid ${C.border}`, marginBottom: 14 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 480 }}>
+              <thead>
+                <tr>{["#", "Barco", "Polígono", "PIN"].map((h) => (
+                  <th key={h} style={{ background: "#0a1520", color: C.textDim, padding: "8px 12px", textAlign: "left", fontSize: 10, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase", fontFamily: "'Barlow Condensed', sans-serif", borderBottom: `1px solid ${C.border}` }}>{h}</th>
+                ))}</tr>
+              </thead>
+              <tbody>
+                {datos.registros.slice(0, 12).map((r, i) => (
+                  <tr key={i} style={{ background: i % 2 === 0 ? C.surface : C.bg, borderBottom: `1px solid ${C.border}` }}>
+                    <td className="mono" style={{ padding: "7px 12px", color: C.textDim }}>{i + 1}</td>
+                    <td style={{ padding: "7px 12px", color: C.text, fontWeight: 600 }}>{r.barco}</td>
+                    <td style={{ padding: "7px 12px", color: C.textMid, fontSize: 12 }}>{r.poligono}</td>
+                    <td className="mono" style={{ padding: "7px 12px", color: C.textDim }}>{r.pin || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {datos.registros.length > 12 && (
+              <div style={{ padding: "6px 12px", fontSize: 11, color: C.textDim }}>… y {datos.registros.length - 12} fila(s) más.</div>
+            )}
+          </div>
+
+          <div style={{ display: "flex", gap: 8 }}>
+            <Btn onClick={confirmar} color={C.green}>Importar y reemplazar</Btn>
+            <Btn outline onClick={() => setDatos(null)}>Cancelar</Btn>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 /* ── TAB CONFIGURACIÓN ─────────────────────────────────────── */
-function TabConfig({ barcos, setBarcos, oficinistaPass, setOficinistaPass, poligonos, setPoligonos, bateas }) {
+function TabConfig({ barcos, setBarcos, poligonos, setPoligonos, bateas, setBateas, setCierres, setExclusiones }) {
+  const aplicarImport = (registros) => {
+    const { poligonos: np, barcos: nb, bateas: nbt } = construirFlotaImport(registros);
+    setPoligonos(np); setBarcos(nb); setBateas(nbt);
+    setCierres([]); setExclusiones([]);
+  };
+  const [actualPass, setActualPass] = useState("");
   const [newPass, setNewPass] = useState("");
   const [confirmPass, setConfirmPass] = useState("");
   const [passMsg, setPassMsg] = useState("");
-  const [pins, setPins] = useState(() => Object.fromEntries(barcos.map((b) => [b.id, b.pin || "0000"])));
+  const [guardandoPass, setGuardandoPass] = useState(false);
+  // Los PIN no se descargan nunca: la casilla arranca vacía y solo sirve para
+  // fijar uno nuevo. `barcosSinPin` avisa de cuántos quedan por poner.
+  const [pins, setPins] = useState({});
+  const [pinMsg, setPinMsg] = useState({});
+  const [sinPin, setSinPin] = useState(null);
+
+  useEffect(() => {
+    let vivo = true;
+    contarBarcosSinPin().then((n) => { if (vivo) setSinPin(n); }).catch(() => {});
+    return () => { vivo = false; };
+  }, [barcos]);
   const [nuevoPol, setNuevoPol] = useState("");
 
-  const savePass = () => {
+  const savePass = async () => {
     if (newPass.length < 4) { setPassMsg("Mínimo 4 caracteres"); return; }
     if (newPass !== confirmPass) { setPassMsg("Las contraseñas no coinciden"); return; }
-    setOficinistaPass(newPass);
-    setNewPass(""); setConfirmPass(""); setPassMsg("✓ Contraseña actualizada");
-    setTimeout(() => setPassMsg(""), 3000);
+    setGuardandoPass(true); setPassMsg("Guardando…");
+    try {
+      const ok = await cambiarPassOficinista(actualPass, newPass);
+      if (ok) {
+        setActualPass(""); setNewPass(""); setConfirmPass("");
+        setPassMsg("✓ Contraseña actualizada");
+        setTimeout(() => setPassMsg(""), 3000);
+      } else {
+        setPassMsg("✗ La contraseña actual no es correcta");
+      }
+    } catch (_) {
+      setPassMsg("✗ Sin conexión con el servidor");
+    } finally {
+      setGuardandoPass(false);
+    }
   };
-  const savePin = (barcoId) => {
-    const pin = pins[barcoId] || "0000";
-    if (!/^\d{4}$/.test(pin)) { alert("El PIN debe ser exactamente 4 dígitos"); return; }
-    setBarcos((bs) => bs.map((b) => (b.id === barcoId ? { ...b, pin } : b)));
+  const savePin = async (barcoId) => {
+    const pin = pins[barcoId] || "";
+    if (!/^\d{4}$/.test(pin)) { setPinMsg((m) => ({ ...m, [barcoId]: "4 dígitos" })); return; }
+    setPinMsg((m) => ({ ...m, [barcoId]: "…" }));
+    try {
+      if (await cambiarPinBarco(barcoId, pin)) {
+        setPins((x) => ({ ...x, [barcoId]: "" }));
+        setPinMsg((m) => ({ ...m, [barcoId]: "✓" }));
+        setBarcos((bs) => bs.map((b) => (b.id === barcoId ? { ...b, tienePin: true } : b)));
+        contarBarcosSinPin().then(setSinPin).catch(() => {});
+        setTimeout(() => setPinMsg((m) => ({ ...m, [barcoId]: "" })), 2500);
+      } else {
+        setPinMsg((m) => ({ ...m, [barcoId]: "✗" }));
+      }
+    } catch (_) {
+      setPinMsg((m) => ({ ...m, [barcoId]: "sin conexión" }));
+    }
   };
   const addPol = () => {
     const n = nuevoPol.trim();
@@ -1512,27 +1871,43 @@ function TabConfig({ barcos, setBarcos, oficinistaPass, setOficinistaPass, polig
       <div style={{ display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
         <Card>
           <div className="cond" style={{ fontSize: 16, fontWeight: 700, color: C.text, marginBottom: 14 }}>🔑 Contraseña Oficinista</div>
+          <Label>Contraseña actual</Label>
+          <Input type="password" value={actualPass} onChange={(e) => setActualPass(e.target.value)} placeholder="Contraseña actual" style={{ marginBottom: 10 }} />
           <Label>Nueva contraseña</Label>
           <Input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Nueva contraseña" style={{ marginBottom: 10 }} />
           <Label>Confirmar</Label>
           <Input type="password" value={confirmPass} onChange={(e) => setConfirmPass(e.target.value)} placeholder="Repetir contraseña" style={{ marginBottom: 14 }} onKeyDown={(e) => e.key === "Enter" && savePass()} />
           {passMsg && <div style={{ fontSize: 12, marginBottom: 10, color: passMsg.startsWith("✓") ? C.green : C.red }}>{passMsg}</div>}
-          <Btn onClick={savePass} color={C.blue} style={{ width: "100%" }}>Guardar contraseña</Btn>
+          <Btn onClick={savePass} color={C.blue} style={{ width: "100%" }} disabled={guardandoPass}>Guardar contraseña</Btn>
         </Card>
 
         <Card>
           <div className="cond" style={{ fontSize: 16, fontWeight: 700, color: C.text, marginBottom: 14 }}>⚓ PINs de socios (4 dígitos)</div>
+          {sinPin > 0 && (
+            <div style={{ fontSize: 12, color: C.accentL, background: "#1a2f45", border: `1px solid ${C.accent}55`,
+                          borderRadius: 8, padding: "8px 12px", marginBottom: 12, lineHeight: 1.5 }}>
+              Quedan <strong>{sinPin}</strong> barco(s) sin PIN propio. Hasta que se lo pongas, esos socios no pueden entrar.
+            </div>
+          )}
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {barcos.filter((b) => b.activo).map((b) => (
               <div key={b.id} style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <div style={{ flex: 1, fontSize: 13, color: C.text, fontWeight: 600 }}>{b.nombre}</div>
-                <input type="text" maxLength={4} value={pins[b.id] || ""}
+                <div style={{ flex: 1, fontSize: 13, color: C.text, fontWeight: 600 }}>
+                  {b.nombre}
+                  {!(b.tienePin || b.pin) && <span style={{ fontSize: 10, color: C.red, marginLeft: 6 }}>sin PIN</span>}
+                </div>
+                {pinMsg[b.id] && <span style={{ fontSize: 11, color: pinMsg[b.id] === "✓" ? C.green : C.red }}>{pinMsg[b.id]}</span>}
+                <input type="password" maxLength={4} value={pins[b.id] || ""} placeholder="····"
                   onChange={(e) => setPins((p) => ({ ...p, [b.id]: e.target.value.replace(/\D/g, "").slice(0, 4) }))}
                   className="mono"
                   style={{ width: 70, background: C.navy, border: `1px solid ${C.border2}`, color: C.text, padding: "6px 10px", borderRadius: 8, fontSize: 14, textAlign: "center", outline: "none", letterSpacing: 4 }} />
                 <Btn small onClick={() => savePin(b.id)} color={C.green}>✓</Btn>
               </div>
             ))}
+          </div>
+          <div style={{ fontSize: 11, color: C.textDim, marginTop: 12, lineHeight: 1.5 }}>
+            Los PIN se guardan cifrados en el servidor y no se pueden volver a leer, ni desde aquí ni desde la
+            base de datos. Si un socio pierde el suyo, ponle uno nuevo.
           </div>
         </Card>
 
@@ -1558,6 +1933,8 @@ function TabConfig({ barcos, setBarcos, oficinistaPass, setOficinistaPass, polig
             <Btn onClick={addPol} color={C.green} disabled={!nuevoPol.trim()}>+ Añadir</Btn>
           </div>
         </Card>
+
+        <ImportarFlotaCard onAplicar={aplicarImport} />
       </div>
     </div>
   );
@@ -1582,41 +1959,106 @@ export default function App() {
   const [exclusiones, setExclusiones] = useState([]);
   const [historial, setHistorial] = useState([]);
   const [pedidoActivo, setPedidoActivo] = useState(null);
-  const [oficinistaPass, setOficinistaPass] = useState("admin");
   const [undoStack, setUndoStack] = useState([]); // snapshots previos a cada pedido (sesión)
   const [tab, setTab] = useState("lista");
   const [role, setRole] = useState(null);
   const [patronBarcoId, setPatronBarcoId] = useState(null);
   const [loaded, setLoaded] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const skipSave = useRef(false); // evita re-guardar justo después de cargar de Supabase
+  const recalculoEnviado = useRef(null); // último juego de fotos de recálculo guardado en Supabase
 
-  /* Persistencia en localStorage */
+  // Aplica un estado completo recibido (de Supabase o de la caché local).
+  const aplicarEstado = (s) => {
+    if (s.poligonos) setPoligonos(s.poligonos);
+    if (s.barcos) setBarcos(s.barcos);
+    if (s.bateas) setBateas(s.bateas);
+    setCierres(s.cierres || []);
+    setExclusiones(s.exclusiones || []);
+    setHistorial(s.historial || []);
+  };
+
+  /* Carga: solo DESPUÉS de identificarse. Sin credencial el servidor no
+     devuelve nada, así que abrir la página ya no descarga ningún dato. */
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem("fabrica-state");
-      if (raw) {
-        const s = JSON.parse(raw);
-        if (s.poligonos) setPoligonos(s.poligonos);
-        if (s.barcos) setBarcos(s.barcos);
-        if (s.bateas) setBateas(s.bateas);
-        if (s.cierres) setCierres(s.cierres);
-        if (s.exclusiones) setExclusiones(s.exclusiones);
-        if (s.historial) setHistorial(s.historial);
-        if (s.oficinistaPass) setOficinistaPass(s.oficinistaPass);
+    if (!role) return;
+    let cancelado = false;
+    (async () => {
+      try {
+        const remoto = await cargarEstado();
+        if (cancelado) return;
+        if (remoto && (remoto.poligonos || []).length > 0) {
+          // Fotos de la lista para corregir pedidos con recálculo exacto (solo oficina, migración 03).
+          const rec = await cargarRecalculo();
+          if (cancelado) return;
+          if (rec) {
+            const porId = new Map(rec.map((r) => [r.id, r.recalculo]));
+            remoto.historial = (remoto.historial || []).map((p) => (porId.has(p.id) ? { ...p, ...porId.get(p.id) } : p));
+            recalculoEnviado.current = JSON.stringify(paqueteRecalculo(remoto.historial));
+          }
+          skipSave.current = true;
+          aplicarEstado(remoto);
+          setOffline(false);
+        } else if (remoto) {
+          // Base de datos vacía: se conserva lo que haya en pantalla.
+          skipSave.current = true;
+        }
+      } catch (_) {
+        if (!cancelado) setOffline(true);
+      } finally {
+        if (!cancelado) setLoaded(true);
       }
-    } catch (_) {}
-    setLoaded(true);
-  }, []);
+    })();
+    return () => { cancelado = true; };
+  }, [role]);
 
+  /* Guardado: caché local siempre; Supabase solo desde la oficina (un único
+     editor). Un PIN recién tecleado (alta de barco o importación) viaja una
+     vez al servidor, que lo cifra; nunca se escribe en la caché local ni se
+     queda en memoria después de guardar. */
   useEffect(() => {
     if (!loaded) return;
     try {
-      localStorage.setItem("fabrica-state", JSON.stringify({ poligonos, barcos, bateas, cierres, exclusiones, historial, oficinistaPass }));
-      // Sincronizar con Supabase
-      syncAllData(poligonos, barcos, bateas, cierres, exclusiones, historial).catch(err =>
-        console.warn("Error sincronizando datos con Supabase:", err)
-      );
+      const sinPines = barcos.map(({ pin, ...b }) => b);
+      localStorage.setItem("fabrica-state", JSON.stringify({ poligonos, barcos: sinPines, bateas, cierres, exclusiones, historial }));
     } catch (_) {}
-  }, [poligonos, barcos, bateas, cierres, exclusiones, historial, oficinistaPass, loaded]);
+    if (skipSave.current) { skipSave.current = false; return; }
+    if (role !== "oficinista") return;
+    const t = setTimeout(() => {
+      guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial })
+        .then(() => {
+          setOffline(false);
+          // Después del estado (las filas del historial ya existen): fotos de recálculo, solo si cambiaron.
+          const paquete = paqueteRecalculo(historial);
+          const firma = JSON.stringify(paquete);
+          if (firma !== recalculoEnviado.current) {
+            guardarRecalculo(paquete).then((ok) => { if (ok) recalculoEnviado.current = firma; });
+          }
+          if (barcos.some((b) => b.pin)) {
+            skipSave.current = true;
+            setBarcos((bs) => bs.map(({ pin, ...b }) => b));
+          }
+        })
+        .catch(() => setOffline(true));
+    }, 800);
+    return () => clearTimeout(t);
+  }, [poligonos, barcos, bateas, cierres, exclusiones, historial, loaded, role]);
+
+  /* Refresco automático para socios: recarga de Supabase cada 15 s y al volver a la pestaña. */
+  useEffect(() => {
+    if (role !== "patron") return;
+    let parar = false;
+    const refrescar = async () => {
+      try {
+        const r = await cargarEstado();
+        if (!parar && r && (r.poligonos || []).length > 0) { skipSave.current = true; aplicarEstado(r); }
+      } catch (_) { /* sin conexión: se conserva lo que ya está en pantalla */ }
+    };
+    const iv = setInterval(refrescar, 15000);
+    const onFocus = () => refrescar();
+    window.addEventListener("focus", onFocus);
+    return () => { parar = true; clearInterval(iv); window.removeEventListener("focus", onFocus); };
+  }, [role]);
 
   /* Deshacer: guarda estado previo a cada pedido y permite revertir (hasta 10 pasos) */
   const pushUndo = (snap) => setUndoStack((s) => [...s, snap].slice(-10));
@@ -1637,14 +2079,21 @@ export default function App() {
     const barcoC = barcos.find((x) => x.id === bc.barcoId);
     const polC = poligonos.find((x) => x.id === bc.poligonoId);
 
-    pushUndo({ bateas, historial, label: `corrección ${pedido.fecha}` });
-
     // 1) Recálculo exacto: se rehace la lista desde el pedido corregido (si hay fotos guardadas).
     const idA = linea.bateaId || erroneaId;
+    const sinAB = (ids) => (ids || []).filter((id) => id !== idA && id !== correctaId);
     const exacto = pedido.dec ? recalcularDesde(historial, bateas, pedidoId, {
-      s: [...pedido.dec.s.filter((id) => id !== idA && id !== correctaId), correctaId],
-      r: pedido.dec.r.filter((id) => id !== idA && id !== correctaId),
-    }) : null;
+      s: [...sinAB(pedido.dec.s), correctaId], r: sinAB(pedido.dec.r), j: sinAB(pedido.dec.j),
+    }, { de: idA, a: correctaId }) : null;
+    if (exacto && exacto.error) {
+      const bt = bateas.find((x) => x.id === exacto.error);
+      const ped = historial.find((x) => x.id === exacto.pedidoId);
+      alert(`No se puede aplicar la corrección: ${barcos.find((x) => x.id === bt?.barcoId)?.nombre || "una batea"} ` +
+        `(media batea) estaría en turno de salto en el pedido del ${ped?.fecha} y no habría podido servir. Revisa los datos.`);
+      return;
+    }
+
+    pushUndo({ bateas, historial, label: `corrección ${pedido.fecha}` });
 
     const registro = {
       ts: Date.now(), fecha: hoy(), motivo: motivo.trim(), autor: autor.trim(),
@@ -1681,6 +2130,19 @@ export default function App() {
     }));
   };
 
+  // El login va PRIMERO: la pantalla de carga solo tiene sentido con sesión
+  // abierta, porque sin credencial no se descarga nada.
+  if (!role) {
+    return (
+      <>
+        <GlobalStyles />
+        <LoginScreen
+          onLoginOficinista={() => { setRole("oficinista"); setTab("lista"); }}
+          onLoginPatron={(bid) => { setRole("patron"); setPatronBarcoId(bid); }} />
+      </>
+    );
+  }
+
   if (!loaded) {
     return (
       <>
@@ -1688,17 +2150,6 @@ export default function App() {
         <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", color: C.textMid }}>
           <div style={{ textAlign: "center" }}><div style={{ marginBottom: 16 }}><AnchorLogo size={64} /></div>Cargando datos...</div>
         </div>
-      </>
-    );
-  }
-
-  if (!role) {
-    return (
-      <>
-        <GlobalStyles />
-        <LoginScreen barcos={barcos} oficinistaPass={oficinistaPass}
-          onLoginOficinista={() => { setRole("oficinista"); setTab("lista"); }}
-          onLoginPatron={(bid) => { setRole("patron"); setPatronBarcoId(bid); }} />
       </>
     );
   }
@@ -1712,7 +2163,7 @@ export default function App() {
           <header style={{ background: "#0a1520", borderBottom: `1px solid ${C.border}`, padding: "0 20px", display: "flex", alignItems: "center", gap: 12, height: 52 }}>
             <AnchorLogo size={28} />
             <div className="cond" style={{ fontSize: 16, fontWeight: 800, color: C.text, flex: 1 }}>{barco?.nombre}</div>
-            <button onClick={() => { setRole(null); setPatronBarcoId(null); }}
+            <button onClick={() => { cerrarSesion(); setRole(null); setPatronBarcoId(null); setLoaded(false); }}
               style={{ background: "transparent", border: `1px solid ${C.border2}`, color: C.textMid, padding: "5px 12px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}>Cerrar sesión</button>
           </header>
           <main style={{ maxWidth: 640, margin: "0 auto", padding: "24px 20px" }}>
@@ -1738,7 +2189,12 @@ export default function App() {
               ⚠ Pedido en curso — {pedidoActivo.fecha}
             </div>
           )}
-          <button onClick={() => setRole(null)} style={{ marginLeft: "auto", background: "transparent", border: `1px solid ${C.border2}`, color: C.textMid, padding: "5px 14px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}>Cerrar sesión</button>
+          {offline && (
+            <div title="No se pudo conectar con la base de datos en la nube. Los cambios se guardan en este equipo y se sincronizarán cuando vuelva la conexión." style={{ fontSize: 12, fontWeight: 700, color: C.red, background: "#1f0808", border: `1px solid ${C.red}50`, padding: "4px 14px", borderRadius: 20 }}>
+              ⚠ Sin conexión — solo local
+            </div>
+          )}
+          <button onClick={() => { cerrarSesion(); setRole(null); setLoaded(false); }} style={{ marginLeft: "auto", background: "transparent", border: `1px solid ${C.border2}`, color: C.textMid, padding: "5px 14px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}>Cerrar sesión</button>
         </header>
 
         <nav className="no-print" style={{ background: "#0a1520", borderBottom: `1px solid ${C.border}`, display: "flex", overflowX: "auto", padding: "0 24px" }}>
@@ -1760,7 +2216,7 @@ export default function App() {
           {tab === "cierres" && <TabCierres poligonos={poligonos} barcos={barcos} bateas={bateas} cierres={cierres} setCierres={setCierres} setBateas={setBateas} historial={historial} />}
           {tab === "exclusiones" && <TabExclusiones barcos={barcos} exclusiones={exclusiones} setExclusiones={setExclusiones} />}
           {tab === "historial" && <TabHistorial historial={historial} bateas={bateas} barcos={barcos} poligonos={poligonos} bloqueado={!!pedidoActivo} onCorregir={corregirLinea} />}
-          {tab === "config" && <TabConfig barcos={barcos} setBarcos={setBarcos} oficinistaPass={oficinistaPass} setOficinistaPass={setOficinistaPass} poligonos={poligonos} setPoligonos={setPoligonos} bateas={bateas} />}
+          {tab === "config" && <TabConfig barcos={barcos} setBarcos={setBarcos} poligonos={poligonos} setPoligonos={setPoligonos} bateas={bateas} setBateas={setBateas} setCierres={setCierres} setExclusiones={setExclusiones} />}
         </main>
       </div>
     </>
