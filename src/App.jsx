@@ -66,6 +66,102 @@ function viajesParaQueLeToque(batea, bateas, barcos, cierres, exclusiones) {
   return { reales, posibles };
 }
 
+// Aplica las decisiones de un pedido a la lista. dec = { s: [ids que sirven], r: [ids que rechazan] }.
+// Devuelve la lista nueva, el estado previo de las servidas (info) y de las que rechazan (rechazadas).
+function aplicarPedido(bateas, dec) {
+  let arr = [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => ({ ...b }));
+  const sirven = new Set(dec.s), rechazan = new Set(dec.r);
+  const rotaIds = new Set();
+  const info = {};
+  const rechazadas = [];
+  arr = arr.map((b) => {
+    if (sirven.has(b.id)) {
+      const nuevoAcum = Math.max(0, b.viajesAcum - 1);
+      info[b.id] = { acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0 };
+      // Rota al final SOLO si no le queda cupo acumulado pendiente.
+      // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
+      // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
+      if (nuevoAcum === 0) rotaIds.add(b.id);
+      return { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0 };
+    }
+    if (rechazan.has(b.id)) {
+      let rech = b.rechazosAcum + 1;
+      let acum = b.viajesAcum;
+      if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
+      rechazadas.push({ bateaId: b.id, acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, perdioAcum: b.viajesAcum > 0 && acum === 0 });
+      return { ...b, rechazosAcum: rech, viajesAcum: acum };
+    }
+    return b;
+  });
+  // Los que rotan van al final (preservando su orden relativo); los demás mantienen su sitio.
+  return { bateas: recalc([...arr.filter((b) => !rotaIds.has(b.id)), ...arr.filter((b) => rotaIds.has(b.id))]), info, rechazadas };
+}
+
+// Foto compacta de la lista (orden + estado) guardada antes de cada pedido para recalcular correcciones.
+// Solo se conserva en los últimos MAX_FOTOS pedidos (≈35 bytes por batea y pedido, solo en este equipo).
+const MAX_FOTOS = 30;
+const fotoLista = (bateas) =>
+  [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => [b.id, b.barcoId, b.poligonoId, b.viajesAcum, b.rechazosAcum]);
+const desdeFoto = (foto) =>
+  foto.map(([id, barcoId, poligonoId, viajesAcum, rechazosAcum], i) => ({ id, barcoId, poligonoId, posicion: i + 1, viajesAcum, rechazosAcum }));
+const podarFotos = (historial) => {
+  const recientes = new Set([...historial].sort((a, b) => b.ts - a.ts).slice(0, MAX_FOTOS).map((p) => p.id));
+  return historial.map((p) => (recientes.has(p.id) || !p.foto ? p : { ...p, foto: undefined, dec: undefined }));
+};
+
+// Lleva a `estado` los cambios hechos FUERA de los pedidos (flota, reaperturas de cierres, correcciones
+// aproximadas) que hay entre `esperado` (lo que dejó un pedido) y `real` (lo que había antes del siguiente).
+function aplicarCambiosExternos(estado, esperado, real) {
+  const mEsp = new Map(esperado.map((b) => [b.id, b]));
+  const mReal = new Map(real.map((b) => [b.id, b]));
+  let arr = estado.filter((b) => !mEsp.has(b.id) || mReal.has(b.id)).map((b) => {
+    const e = mEsp.get(b.id), r = mReal.get(b.id);
+    if (!e || !r) return b;
+    return {
+      ...b, barcoId: r.barcoId, poligonoId: r.poligonoId,
+      viajesAcum: Math.max(0, b.viajesAcum + r.viajesAcum - e.viajesAcum),
+      rechazosAcum: Math.max(0, b.rechazosAcum + r.rechazosAcum - e.rechazosAcum),
+    };
+  });
+  const realOrd = [...real].sort((a, b) => a.posicion - b.posicion);
+  realOrd.forEach((r, i) => {
+    if (mEsp.has(r.id) || arr.some((b) => b.id === r.id)) return;
+    // Batea nueva: se inserta delante de la siguiente batea ya existente en la lista real;
+    // si no hay ninguna detrás (caso normal: las altas van al final), se añade al final.
+    const sig = realOrd.slice(i + 1).find((x) => mEsp.has(x.id));
+    const idx = sig ? arr.findIndex((b) => b.id === sig.id) : -1;
+    if (idx < 0) arr.push({ ...r }); else arr.splice(idx, 0, { ...r });
+  });
+  return recalc(arr);
+}
+
+// Recálculo EXACTO: rehace desde el pedido corregido todos los pedidos posteriores con sus mismas
+// decisiones, y conserva los cambios externos entre pedidos. Devuelve null si faltan fotos.
+function recalcularDesde(historial, bateasActuales, pedidoId, nuevaDec) {
+  const orden = [...historial].sort((a, b) => a.ts - b.ts);
+  const k = orden.findIndex((p) => p.id === pedidoId);
+  if (k < 0 || orden.slice(k).some((p) => !p.foto || !p.dec)) return null;
+  let estado = desdeFoto(orden[k].foto);
+  const actualizados = {};
+  for (let j = k; j < orden.length; j++) {
+    const p = orden[j];
+    const dec = j === k ? nuevaDec : p.dec;
+    const fotoNueva = fotoLista(estado);
+    const nuevo = aplicarPedido(estado, dec);
+    const esperado = aplicarPedido(desdeFoto(p.foto), p.dec).bateas;
+    const real = j + 1 < orden.length ? desdeFoto(orden[j + 1].foto) : bateasActuales;
+    // Si entre pedidos alguien reordenó la lista a mano (corrección aproximada de un pedido viejo),
+    // la repetición no es fiable: se renuncia al recálculo exacto.
+    const ids = new Set(esperado.map((b) => b.id));
+    const ordReal = [...real].sort((a, b) => a.posicion - b.posicion).map((b) => b.id).filter((id) => ids.has(id));
+    const comunes = new Set(ordReal);
+    if (ordReal.join() !== esperado.map((b) => b.id).filter((id) => comunes.has(id)).join()) return null;
+    estado = aplicarCambiosExternos(nuevo.bateas, esperado, real);
+    actualizados[p.id] = { foto: fotoNueva, dec, info: nuevo.info, rechazadas: nuevo.rechazadas };
+  }
+  return { bateas: estado, actualizados, nPosteriores: orden.length - 1 - k };
+}
+
 // Corrección de un viaje registrado a la batea equivocada (A) que en realidad sirvió B.
 // Compensa sobre el estado ACTUAL de la lista (pueden haber pasado pedidos después):
 //  · A recupera el cupo acumulado consumido y su contador de rechazos previo.
@@ -546,47 +642,24 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
 
   const confirmar = () => {
     if (!pedidoActivo) return;
-    let arr = bateas.map((b) => ({ ...b }));
-    const lineas = [];
-    const rotaIds = new Set();
-    const rechazadas = []; // estado previo de las que rechazan (para correcciones)
-
-    pedidoActivo.asigs.forEach((a) => {
-      const idx = arr.findIndex((b) => b.id === a.bateaId);
-      if (idx < 0) return;
-      if (a.resultado === "sirve") {
-        const b = arr[idx];
-        const nuevoAcum = Math.max(0, b.viajesAcum - 1);
-        arr[idx] = { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0 };
-        lineas.push({
-          barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1,
-          bateaId: a.bateaId, barcoId: a.barcoId,
-          acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0,
-        });
-        // Rota al final SOLO si no le queda cupo acumulado pendiente.
-        // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
-        // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
-        if (nuevoAcum === 0) rotaIds.add(a.bateaId);
-      } else {
-        const b = arr[idx];
-        let rech = b.rechazosAcum + 1;
-        let acum = b.viajesAcum;
-        if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
-        rechazadas.push({ bateaId: b.id, acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, perdioAcum: b.viajesAcum > 0 && acum === 0 });
-        arr[idx] = { ...b, rechazosAcum: rech, viajesAcum: acum };
-      }
-    });
-
-    // Los que rotan van al final (preservando su orden relativo); los demás mantienen su sitio.
-    const quedan = arr.filter((b) => !rotaIds.has(b.id));
-    const alFinal = arr.filter((b) => rotaIds.has(b.id));
-    arr = recalc([...quedan, ...alFinal]);
+    const dec = {
+      s: pedidoActivo.asigs.filter((a) => a.resultado === "sirve").map((a) => a.bateaId),
+      r: pedidoActivo.asigs.filter((a) => a.resultado !== "sirve").map((a) => a.bateaId),
+    };
+    const { bateas: arr, info, rechazadas } = aplicarPedido(bateas, dec);
+    const lineas = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && info[a.bateaId]).map((a) => ({
+      barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1,
+      bateaId: a.bateaId, barcoId: a.barcoId, ...info[a.bateaId],
+    }));
 
     // Guarda el estado PREVIO para poder deshacer este pedido.
     if (pushUndo) pushUndo({ bateas, historial, label: `${pedidoActivo.fecha} · ${lineas.length} viaje(s)` });
 
     setBateas(arr);
-    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, ts: Date.now() }, ...h]);
+    setHistorial((h) => podarFotos([{
+      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, ts: Date.now(),
+      foto: fotoLista(bateas), dec, // para recalcular con exactitud si se corrige este pedido
+    }, ...h]));
     setPedidoActivo(null);
   };
 
@@ -1043,8 +1116,12 @@ function TabExclusiones({ barcos, exclusiones, setExclusiones }) {
 }
 
 /* ── TAB HISTORIAL ─────────────────────────────────────────── */
-function ModalCorreccion({ pedido, lineaIdx, bateas, barcos, poligonos, onConfirm, onCancel }) {
+function ModalCorreccion({ pedido, lineaIdx, historial, bateas, barcos, poligonos, onConfirm, onCancel }) {
   const linea = pedido.lineas[lineaIdx];
+  // Exacto si este pedido y todos los posteriores conservan su foto de la lista.
+  const posteriores = historial.filter((p) => p.ts > pedido.ts);
+  const exactoPosible = !!pedido.foto && posteriores.every((p) => p.foto && p.dec);
+  const nPost = posteriores.length;
   const nombreBatea = (bt) => {
     const b = barcos.find((x) => x.id === bt.barcoId);
     const p = poligonos.find((x) => x.id === bt.poligonoId);
@@ -1063,6 +1140,7 @@ function ModalCorreccion({ pedido, lineaIdx, bateas, barcos, poligonos, onConfir
   const [correctaId, setCorrectaId] = useState("");
   const [motivo, setMotivo] = useState("");
   const [autor, setAutor] = useState("");
+  const yaSirvieron = new Set(pedido.lineas.map((l) => l.bateaId).filter(Boolean));
   const valido = correctaId && correctaId !== erroneaId && (candidatasErronea.length === 0 || erroneaId) && motivo.trim() && autor.trim();
 
   return (
@@ -1086,7 +1164,7 @@ function ModalCorreccion({ pedido, lineaIdx, bateas, barcos, poligonos, onConfir
         <Label>Barco / batea que realmente sirvió</Label>
         <Sel value={correctaId} onChange={(e) => setCorrectaId(e.target.value)} style={{ marginBottom: 12 }}>
           <option value="">Seleccionar...</option>
-          {ordenadas.filter((bt) => bt.id !== erroneaId).map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
+          {ordenadas.filter((bt) => bt.id !== erroneaId && !yaSirvieron.has(bt.id)).map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
         </Sel>
 
         <Label>Motivo de la corrección</Label>
@@ -1096,7 +1174,10 @@ function ModalCorreccion({ pedido, lineaIdx, bateas, barcos, poligonos, onConfir
         <Input value={autor} onChange={(e) => setAutor(e.target.value)} placeholder="Nombre de quien corrige" style={{ marginBottom: 12 }} />
 
         <div style={{ fontSize: 12, color: C.textDim, marginBottom: 16 }}>
-          La lista se ajusta: la batea errónea recupera su turno y la correcta pasa a servida. El cambio queda registrado en el historial y se puede deshacer desde la pestaña Pedido.
+          {exactoPosible
+            ? <>Recálculo <strong style={{ color: C.green }}>exacto</strong>: se rehace la lista desde este pedido{nPost > 0 ? `, repitiendo los ${nPost} pedido(s) posteriores con sus mismas decisiones` : ""}.</>
+            : <>Recálculo <strong style={{ color: C.orange }}>aproximado</strong> (pedido sin foto guardada de la lista; solo se guardan los últimos {MAX_FOTOS}): se ajustan la batea errónea y la correcta sobre la lista actual. Revisa después sus posiciones en la pestaña Lista.</>}
+          {" "}El cambio queda registrado en el historial y se puede deshacer desde la pestaña Pedido.
         </div>
         <div style={{ display: "flex", gap: 10 }}>
           <Btn onClick={() => onConfirm({ erroneaId, correctaId, motivo, autor })} color={C.orange} disabled={!valido} style={{ flex: 1 }}>Confirmar corrección</Btn>
@@ -1143,8 +1224,8 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Historial");
     if (correccionesFiltradas.length) {
-      const corr = [["Fecha corrección", "Fecha pedido", "Barco registrado", "Polígono registrado", "Barco correcto", "Polígono correcto", "Motivo", "Corregido por"]];
-      correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.dePoligono || "", c.aBarco, c.aPoligono || "", c.motivo, c.autor]));
+      const corr = [["Fecha corrección", "Fecha pedido", "Barco registrado", "Polígono registrado", "Barco correcto", "Polígono correcto", "Motivo", "Corregido por", "Recálculo"]];
+      correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.dePoligono || "", c.aBarco, c.aPoligono || "", c.motivo, c.autor, c.metodo || "aproximado"]));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
     }
     const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
@@ -1242,7 +1323,7 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
                         </div>
                         {cs.map((c, k) => (
                           <div key={k} style={{ fontSize: 11, color: C.textMid, marginTop: 4 }}>
-                            {c.fecha} · <span style={{ textDecoration: "line-through" }}>{c.deBarco}</span> → {c.aBarco} · «{c.motivo}» · por {c.autor}
+                            {c.fecha} · <span style={{ textDecoration: "line-through" }}>{c.deBarco}</span> → {c.aBarco} · «{c.motivo}» · por {c.autor}{c.metodo ? ` · recálculo ${c.metodo}` : ""}
                           </div>
                         ))}
                       </div>
@@ -1277,7 +1358,7 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
         const pedido = historial.find((x) => x.id === corrigiendo.pedidoId);
         if (!pedido) return null;
         return (
-          <ModalCorreccion pedido={pedido} lineaIdx={corrigiendo.lineaIdx} bateas={bateas} barcos={barcos} poligonos={poligonos}
+          <ModalCorreccion pedido={pedido} historial={historial} lineaIdx={corrigiendo.lineaIdx} bateas={bateas} barcos={barcos} poligonos={poligonos}
             onCancel={() => setCorrigiendo(null)}
             onConfirm={(datos) => { onCorregir(corrigiendo.pedidoId, corrigiendo.lineaIdx, datos); setCorrigiendo(null); }} />
         );
@@ -1557,23 +1638,47 @@ export default function App() {
     const polC = poligonos.find((x) => x.id === bc.poligonoId);
 
     pushUndo({ bateas, historial, label: `corrección ${pedido.fecha}` });
-    setBateas(aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId));
+
+    // 1) Recálculo exacto: se rehace la lista desde el pedido corregido (si hay fotos guardadas).
+    const idA = linea.bateaId || erroneaId;
+    const exacto = pedido.dec ? recalcularDesde(historial, bateas, pedidoId, {
+      s: [...pedido.dec.s.filter((id) => id !== idA && id !== correctaId), correctaId],
+      r: pedido.dec.r.filter((id) => id !== idA && id !== correctaId),
+    }) : null;
 
     const registro = {
       ts: Date.now(), fecha: hoy(), motivo: motivo.trim(), autor: autor.trim(),
       deBarco: linea.barcoNombre, dePoligono: linea.poligonoNombre, deBateaId: erroneaId,
       aBarco: barcoC?.nombre, aPoligono: polC?.nombre, aBateaId: correctaId,
+      metodo: exacto ? "exacto" : "aproximado",
+      ...(exacto ? { pedidosRecalculados: exacto.nPosteriores + 1 } : {}),
     };
     const nuevaLinea = {
       ...linea,
       barcoNombre: barcoC?.nombre, poligonoNombre: polC?.nombre, bateaId: correctaId, barcoId: bc.barcoId,
-      // Los datos previos de la línea ya no aplican tras corregirla (una segunda corrección usará la vía aproximada).
+      // Sin recálculo exacto, los datos previos dejan de aplicar (una segunda corrección será aproximada).
       acumPrev: undefined, rechPrev: undefined, rota: undefined,
       correcciones: [...(linea.correcciones || []), registro],
     };
-    setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
-      ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
-    })));
+
+    if (!exacto) {
+      // 2) Sin fotos (pedido antiguo): compensación aproximada sobre la lista actual.
+      setBateas(aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId));
+      setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
+        ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+      })));
+      return;
+    }
+
+    setBateas(exacto.bateas);
+    setHistorial((h) => h.map((p) => {
+      const act = exacto.actualizados[p.id];
+      if (!act) return p;
+      const lineas = p.lineas
+        .map((l, i) => (p.id === pedidoId && i === lineaIdx ? nuevaLinea : l))
+        .map((l) => (l.bateaId && act.info[l.bateaId] ? { ...l, ...act.info[l.bateaId] } : l));
+      return { ...p, lineas, foto: act.foto, dec: act.dec, rechazadas: act.rechazadas };
+    }));
   };
 
   if (!loaded) {
