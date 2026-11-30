@@ -66,6 +66,50 @@ function viajesParaQueLeToque(batea, bateas, barcos, cierres, exclusiones) {
   return { reales, posibles };
 }
 
+// Corrección de un viaje registrado a la batea equivocada (A) que en realidad sirvió B.
+// Compensa sobre el estado ACTUAL de la lista (pueden haber pasado pedidos después):
+//  · A recupera el cupo acumulado consumido y su contador de rechazos previo.
+//  · B queda como servida: consume 1 de acumulado (si tenía) y resetea rechazos;
+//    si B había perdido su acumulado por 3 rechazos en ese mismo pedido, se le devuelve.
+//  · Orden: si A rotó y B rota → intercambian posición; si solo A rotó → A vuelve
+//    justo delante de B; si solo B rota → B al final; si ninguno rota → sin movimiento.
+// Líneas antiguas sin datos previos: se asume que A rotó sin consumir acumulado (caso normal).
+function aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId) {
+  let arr = [...bateas].sort((a, b) => a.posicion - b.posicion).map((b) => ({ ...b }));
+  const ia = arr.findIndex((b) => b.id === erroneaId);
+  const ib = arr.findIndex((b) => b.id === correctaId);
+  if (ib < 0) return bateas;
+
+  const tieneDatos = linea.bateaId === erroneaId && linea.acumPrev !== undefined;
+  const rotaA = ia >= 0 && (tieneDatos ? !!linea.rota : true);
+  if (ia >= 0) {
+    const a = arr[ia];
+    arr[ia] = {
+      ...a,
+      viajesAcum: a.viajesAcum + (tieneDatos && linea.acumPrev > 0 ? 1 : 0),
+      rechazosAcum: tieneDatos ? linea.rechPrev : a.rechazosAcum,
+    };
+  }
+
+  const b = arr[ib];
+  const rechB = (pedido.rechazadas || []).find((r) => r.bateaId === correctaId);
+  const baseAcum = rechB && rechB.perdioAcum ? rechB.acumPrev : b.viajesAcum;
+  const nuevoAcumB = Math.max(0, baseAcum - 1);
+  const rotaB = nuevoAcumB === 0;
+  arr[ib] = { ...b, viajesAcum: nuevoAcumB, rechazosAcum: 0 };
+
+  if (rotaA && rotaB) {
+    [arr[ia], arr[ib]] = [arr[ib], arr[ia]];
+  } else if (rotaA) {
+    const [a] = arr.splice(ia, 1);
+    arr.splice(arr.findIndex((x) => x.id === correctaId), 0, a);
+  } else if (rotaB) {
+    const [bb] = arr.splice(ib, 1);
+    arr.push(bb);
+  }
+  return recalc(arr);
+}
+
 // Cálculo automático de viajes acumulados al reabrir un polígono.
 // Mientras el polígono estuvo cerrado, los demás siguieron sacando viajes;
 // se compensa a cada batea cerrada con su parte proporcional.
@@ -505,6 +549,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     let arr = bateas.map((b) => ({ ...b }));
     const lineas = [];
     const rotaIds = new Set();
+    const rechazadas = []; // estado previo de las que rechazan (para correcciones)
 
     pedidoActivo.asigs.forEach((a) => {
       const idx = arr.findIndex((b) => b.id === a.bateaId);
@@ -513,7 +558,11 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         const b = arr[idx];
         const nuevoAcum = Math.max(0, b.viajesAcum - 1);
         arr[idx] = { ...b, viajesAcum: nuevoAcum, rechazosAcum: 0 };
-        lineas.push({ barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1 });
+        lineas.push({
+          barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1,
+          bateaId: a.bateaId, barcoId: a.barcoId,
+          acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, rota: nuevoAcum === 0,
+        });
         // Rota al final SOLO si no le queda cupo acumulado pendiente.
         // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
         // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
@@ -523,6 +572,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         let rech = b.rechazosAcum + 1;
         let acum = b.viajesAcum;
         if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
+        rechazadas.push({ bateaId: b.id, acumPrev: b.viajesAcum, rechPrev: b.rechazosAcum, perdioAcum: b.viajesAcum > 0 && acum === 0 });
         arr[idx] = { ...b, rechazosAcum: rech, viajesAcum: acum };
       }
     });
@@ -536,7 +586,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     if (pushUndo) pushUndo({ bateas, historial, label: `${pedidoActivo.fecha} · ${lineas.length} viaje(s)` });
 
     setBateas(arr);
-    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, ts: Date.now() }, ...h]);
+    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, ts: Date.now() }, ...h]);
     setPedidoActivo(null);
   };
 
@@ -559,7 +609,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
             <>
               <div style={{ borderTop: `1px solid ${C.border}`, margin: "16px 0 12px" }} />
               <Btn outline color={C.orange} onClick={onUndo} style={{ width: "100%" }}>
-                ↩ Deshacer último pedido ({undoStack[undoStack.length - 1].label})
+                ↩ Deshacer último cambio ({undoStack[undoStack.length - 1].label})
               </Btn>
               <div style={{ fontSize: 11, color: C.textDim, marginTop: 8, textAlign: "center" }}>
                 Revierte la lista y el historial al estado anterior. {undoStack.length} paso(s) disponible(s).
@@ -993,10 +1043,75 @@ function TabExclusiones({ barcos, exclusiones, setExclusiones }) {
 }
 
 /* ── TAB HISTORIAL ─────────────────────────────────────────── */
-function TabHistorial({ historial }) {
+function ModalCorreccion({ pedido, lineaIdx, bateas, barcos, poligonos, onConfirm, onCancel }) {
+  const linea = pedido.lineas[lineaIdx];
+  const nombreBatea = (bt) => {
+    const b = barcos.find((x) => x.id === bt.barcoId);
+    const p = poligonos.find((x) => x.id === bt.poligonoId);
+    return `#${bt.posicion} · ${b?.nombre || "?"} · ${p?.nombre || "?"}`;
+  };
+  const ordenadas = [...bateas].sort((a, b) => a.posicion - b.posicion);
+  // Bateas candidatas a ser la registrada por error: la guardada en la línea o, en líneas antiguas, las del barco/polígono con ese nombre.
+  const candidatasErronea = linea.bateaId && bateas.some((b) => b.id === linea.bateaId)
+    ? bateas.filter((b) => b.id === linea.bateaId)
+    : ordenadas.filter((bt) => {
+      const b = barcos.find((x) => x.id === bt.barcoId);
+      const p = poligonos.find((x) => x.id === bt.poligonoId);
+      return b?.nombre === linea.barcoNombre && p?.nombre === linea.poligonoNombre;
+    });
+  const [erroneaId, setErroneaId] = useState(candidatasErronea.length === 1 ? candidatasErronea[0].id : "");
+  const [correctaId, setCorrectaId] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [autor, setAutor] = useState("");
+  const valido = correctaId && correctaId !== erroneaId && (candidatasErronea.length === 0 || erroneaId) && motivo.trim() && autor.trim();
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000a", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
+      <Card style={{ maxWidth: 480, width: "100%", maxHeight: "90vh", overflowY: "auto" }}>
+        <div className="cond" style={{ fontSize: 20, fontWeight: 800, color: C.orange, marginBottom: 6 }}>✎ Corregir viaje</div>
+        <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16 }}>
+          Pedido {pedido.fecha}{pedido.desc ? ` · ${pedido.desc}` : ""} — registrado a <strong style={{ color: C.text }}>{linea.barcoNombre}</strong> · {linea.poligonoNombre}
+        </div>
+
+        <Label>Batea registrada por error</Label>
+        {candidatasErronea.length === 0 ? (
+          <div style={{ fontSize: 12, color: C.textDim, marginBottom: 12 }}>La batea original ya no existe (barco dado de baja). Solo se ajustará la batea correcta.</div>
+        ) : (
+          <Sel value={erroneaId} onChange={(e) => setErroneaId(e.target.value)} style={{ marginBottom: 12 }}>
+            {candidatasErronea.length > 1 && <option value="">Seleccionar batea...</option>}
+            {candidatasErronea.map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
+          </Sel>
+        )}
+
+        <Label>Barco / batea que realmente sirvió</Label>
+        <Sel value={correctaId} onChange={(e) => setCorrectaId(e.target.value)} style={{ marginBottom: 12 }}>
+          <option value="">Seleccionar...</option>
+          {ordenadas.filter((bt) => bt.id !== erroneaId).map((bt) => <option key={bt.id} value={bt.id}>{nombreBatea(bt)}</option>)}
+        </Sel>
+
+        <Label>Motivo de la corrección</Label>
+        <Input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej.: se anotó el barco de al lado" style={{ marginBottom: 12 }} />
+
+        <Label>Corregido por</Label>
+        <Input value={autor} onChange={(e) => setAutor(e.target.value)} placeholder="Nombre de quien corrige" style={{ marginBottom: 12 }} />
+
+        <div style={{ fontSize: 12, color: C.textDim, marginBottom: 16 }}>
+          La lista se ajusta: la batea errónea recupera su turno y la correcta pasa a servida. El cambio queda registrado en el historial y se puede deshacer desde la pestaña Pedido.
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Btn onClick={() => onConfirm({ erroneaId, correctaId, motivo, autor })} color={C.orange} disabled={!valido} style={{ flex: 1 }}>Confirmar corrección</Btn>
+          <Btn outline onClick={onCancel}>Cancelar</Btn>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorregir }) {
   const [desde, setDesde] = useState("");
   const [hasta, setHasta] = useState("");
   const [vista, setVista] = useState("pedidos");
+  const [corrigiendo, setCorrigiendo] = useState(null); // { pedidoId, lineaIdx }
 
   const filtrado = useMemo(
     () => historial.filter((p) => {
@@ -1019,15 +1134,31 @@ function TabHistorial({ historial }) {
 
   const exportarExcel = () => {
     const wb = XLSX.utils.book_new();
-    const detalle = [["Fecha", "Descripción", "Barco", "Polígono", "Viajes"]];
-    filtrado.forEach((p) => p.lineas.forEach((l) => detalle.push([p.fecha, p.desc || "", l.barcoNombre, l.poligonoNombre || "", l.viajes])));
+    const detalle = [["Fecha", "Descripción", "Barco", "Polígono", "Viajes", "Corregido", "Barco original", "Motivo", "Corregido por", "Fecha corrección"]];
+    filtrado.forEach((p) => p.lineas.forEach((l) => {
+      const cs = l.correcciones || [];
+      const ult = cs[cs.length - 1];
+      detalle.push([p.fecha, p.desc || "", l.barcoNombre, l.poligonoNombre || "", l.viajes,
+        cs.length ? "Sí" : "", cs.length ? cs[0].deBarco : "", ult?.motivo || "", ult?.autor || "", ult?.fecha || ""]);
+    }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Historial");
+    if (correccionesFiltradas.length) {
+      const corr = [["Fecha corrección", "Fecha pedido", "Barco registrado", "Polígono registrado", "Barco correcto", "Polígono correcto", "Motivo", "Corregido por"]];
+      correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.dePoligono || "", c.aBarco, c.aPoligono || "", c.motivo, c.autor]));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
+    }
     const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
     resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_viajes_fabrica${sufijo}.xlsx`);
   };
+
+  const correccionesFiltradas = useMemo(
+    () => filtrado.flatMap((pedido) => pedido.lineas.flatMap((l) => (l.correcciones || []).map((c) => ({ pedido, c }))))
+      .sort((a, b) => b.c.ts - a.c.ts),
+    [filtrado]
+  );
 
   const totalViajes = filtrado.reduce((s, p) => s + p.lineas.reduce((ss, l) => ss + l.viajes, 0), 0);
 
@@ -1058,12 +1189,12 @@ function TabHistorial({ historial }) {
             <Input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} />
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            {["pedidos", "barcos"].map((v) => (
+            {["pedidos", "barcos", "correcciones"].map((v) => (
               <button key={v} onClick={() => setVista(v)} style={{
                 padding: "8px 14px", borderRadius: 8, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 700, fontFamily: "'Barlow', sans-serif",
                 background: vista === v ? C.blue : C.navy, color: vista === v ? "#fff" : C.textMid,
-              }}>{v === "pedidos" ? "Por pedido" : "Por barco"}</button>
+              }}>{v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : `Correcciones (${correccionesFiltradas.length})`}</button>
             ))}
           </div>
           {(desde || hasta) && <Btn small outline onClick={() => { setDesde(""); setHasta(""); }}>✕ Limpiar</Btn>}
@@ -1091,18 +1222,66 @@ function TabHistorial({ historial }) {
                   </span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {p.lineas.map((l, i) => (
-                    <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "6px 12px", borderRadius: 8, background: "#0a2010", fontSize: 13 }}>
-                      <span style={{ color: C.text }}>{l.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {l.poligonoNombre}</span></span>
-                      <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.viajes} viaje{l.viajes !== 1 ? "s" : ""}</span>
-                    </div>
-                  ))}
+                  {p.lineas.map((l, i) => {
+                    const cs = l.correcciones || [];
+                    return (
+                      <div key={i} style={{ padding: "6px 12px", borderRadius: 8, background: cs.length ? "#201505" : "#0a2010", border: cs.length ? `1px solid ${C.orange}50` : "1px solid transparent", fontSize: 13 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span style={{ color: C.text }}>
+                            {l.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {l.poligonoNombre}</span>
+                            {cs.length > 0 && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange, border: `1px solid ${C.orange}`, borderRadius: 10, padding: "1px 7px" }}>✎ CORREGIDO</span>}
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.viajes} viaje{l.viajes !== 1 ? "s" : ""}</span>
+                            {onCorregir && (
+                              <button className="no-print" disabled={bloqueado} onClick={() => setCorrigiendo({ pedidoId: p.id, lineaIdx: i })}
+                                title={bloqueado ? "Termina o cancela el pedido en curso para corregir" : "Corregir barco de este viaje"}
+                                style={{ background: "transparent", border: `1px solid ${C.border2}`, color: C.orange, borderRadius: 6, padding: "2px 8px", fontSize: 11, cursor: bloqueado ? "not-allowed" : "pointer", opacity: bloqueado ? 0.4 : 1 }}>✎ Corregir</button>
+                            )}
+                          </span>
+                        </div>
+                        {cs.map((c, k) => (
+                          <div key={k} style={{ fontSize: 11, color: C.textMid, marginTop: 4 }}>
+                            {c.fecha} · <span style={{ textDecoration: "line-through" }}>{c.deBarco}</span> → {c.aBarco} · «{c.motivo}» · por {c.autor}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
                 </div>
               </Card>
             );
           })}
         </div>
       )}
+
+      {vista === "correcciones" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {correccionesFiltradas.length === 0 && <div style={{ textAlign: "center", padding: 40, color: C.textDim }}>Sin correcciones en el periodo seleccionado</div>}
+          {correccionesFiltradas.map(({ pedido, c }, i) => (
+            <Card key={i} style={{ padding: "12px 16px", borderColor: `${C.orange}60` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <span style={{ textDecoration: "line-through", color: C.textMid }}>{c.deBarco}</span> → <strong>{c.aBarco}</strong>
+                  <span style={{ color: C.textDim, fontSize: 11 }}> · pedido {pedido.fecha}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: C.textDim }}>{c.fecha} · {c.autor}</span>
+              </div>
+              <div style={{ fontSize: 12, color: C.textMid, marginTop: 4 }}>«{c.motivo}»</div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {corrigiendo && (() => {
+        const pedido = historial.find((x) => x.id === corrigiendo.pedidoId);
+        if (!pedido) return null;
+        return (
+          <ModalCorreccion pedido={pedido} lineaIdx={corrigiendo.lineaIdx} bateas={bateas} barcos={barcos} poligonos={poligonos}
+            onCancel={() => setCorrigiendo(null)}
+            onConfirm={(datos) => { onCorregir(corrigiendo.pedidoId, corrigiendo.lineaIdx, datos); setCorrigiendo(null); }} />
+        );
+      })()}
 
       {vista === "barcos" && (
         <div style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${C.border}` }}>
@@ -1368,6 +1547,35 @@ export default function App() {
     setUndoStack((s) => s.slice(0, -1));
   };
 
+  /* Corrección de un viaje registrado al barco equivocado (queda registrada en la línea) */
+  const corregirLinea = (pedidoId, lineaIdx, { erroneaId, correctaId, motivo, autor }) => {
+    const pedido = historial.find((p) => p.id === pedidoId);
+    const linea = pedido?.lineas[lineaIdx];
+    const bc = bateas.find((b) => b.id === correctaId);
+    if (!pedido || !linea || !bc || erroneaId === correctaId) return;
+    const barcoC = barcos.find((x) => x.id === bc.barcoId);
+    const polC = poligonos.find((x) => x.id === bc.poligonoId);
+
+    pushUndo({ bateas, historial, label: `corrección ${pedido.fecha}` });
+    setBateas(aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId));
+
+    const registro = {
+      ts: Date.now(), fecha: hoy(), motivo: motivo.trim(), autor: autor.trim(),
+      deBarco: linea.barcoNombre, dePoligono: linea.poligonoNombre, deBateaId: erroneaId,
+      aBarco: barcoC?.nombre, aPoligono: polC?.nombre, aBateaId: correctaId,
+    };
+    const nuevaLinea = {
+      ...linea,
+      barcoNombre: barcoC?.nombre, poligonoNombre: polC?.nombre, bateaId: correctaId, barcoId: bc.barcoId,
+      // Los datos previos de la línea ya no aplican tras corregirla (una segunda corrección usará la vía aproximada).
+      acumPrev: undefined, rechPrev: undefined, rota: undefined,
+      correcciones: [...(linea.correcciones || []), registro],
+    };
+    setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
+      ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+    })));
+  };
+
   if (!loaded) {
     return (
       <>
@@ -1446,7 +1654,7 @@ export default function App() {
           {tab === "flota" && <TabFlota barcos={barcos} bateas={bateas} poligonos={poligonos} cierres={cierres} setBarcos={setBarcos} setBateas={setBateas} />}
           {tab === "cierres" && <TabCierres poligonos={poligonos} barcos={barcos} bateas={bateas} cierres={cierres} setCierres={setCierres} setBateas={setBateas} historial={historial} />}
           {tab === "exclusiones" && <TabExclusiones barcos={barcos} exclusiones={exclusiones} setExclusiones={setExclusiones} />}
-          {tab === "historial" && <TabHistorial historial={historial} />}
+          {tab === "historial" && <TabHistorial historial={historial} bateas={bateas} barcos={barcos} poligonos={poligonos} bloqueado={!!pedidoActivo} onCorregir={corregirLinea} />}
           {tab === "config" && <TabConfig barcos={barcos} setBarcos={setBarcos} oficinistaPass={oficinistaPass} setOficinistaPass={setOficinistaPass} poligonos={poligonos} setPoligonos={setPoligonos} bateas={bateas} />}
         </main>
       </div>

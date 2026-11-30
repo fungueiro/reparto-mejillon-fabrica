@@ -351,10 +351,22 @@ export async function syncHistorial(historial) {
   try {
     const { data: existing } = await supabase
       .from("historial")
-      .select("id");
+      .select("id, lineas");
 
     const existingIds = new Set(existing?.map(h => h.id) || []);
     const newHistorial = historial.filter(h => !existingIds.has(h.id));
+
+    // Pedidos ya guardados cuyas líneas se corrigieron después: se actualizan sus lineas.
+    // Se compara el nº de correcciones (no el JSON completo: jsonb reordena claves).
+    const nCorr = (lineas) => (lineas || []).reduce((s, l) => s + ((l && l.correcciones) || []).length, 0);
+    const remotas = new Map((existing || []).map(h => [h.id, nCorr(h.lineas)]));
+    for (const h of historial.filter(h => existingIds.has(h.id) && nCorr(h.lineas) !== remotas.get(h.id))) {
+      const { error } = await supabase
+        .from("historial")
+        .update({ lineas: h.lineas })
+        .eq("id", h.id);
+      if (error) console.warn("Error actualizando corrección de historial:", error);
+    }
 
     if (newHistorial.length > 0) {
       const { error } = await supabase
