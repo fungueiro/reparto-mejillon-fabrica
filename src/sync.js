@@ -337,7 +337,7 @@ export async function loadHistorial() {
     return (data || []).map(h => ({
       id: h.id,
       fecha: h.fecha,
-      descripcion: h.descripcion,
+      desc: h.descripcion || "",
       ts: h.ts,
       lineas: h.lineas || []
     }));
@@ -351,10 +351,21 @@ export async function syncHistorial(historial) {
   try {
     const { data: existing } = await supabase
       .from("historial")
-      .select("id");
+      .select("id, descripcion");
 
     const existingIds = new Set(existing?.map(h => h.id) || []);
     const newHistorial = historial.filter(h => !existingIds.has(h.id));
+
+    // Backfill: filas ya subidas sin descripción (bug previo desc/descripcion)
+    const sinDesc = new Set((existing || []).filter(h => !h.descripcion).map(h => h.id));
+    const pendientes = historial.filter(h => h.desc && sinDesc.has(h.id));
+    for (const h of pendientes) {
+      const { error } = await supabase
+        .from("historial")
+        .update({ descripcion: h.desc })
+        .eq("id", h.id);
+      if (error) console.warn("Error rellenando descripción de historial:", error);
+    }
 
     if (newHistorial.length > 0) {
       const { error } = await supabase
@@ -362,7 +373,7 @@ export async function syncHistorial(historial) {
         .insert(newHistorial.map(h => ({
           id: h.id,
           fecha: h.fecha,
-          descripcion: h.descripcion,
+          descripcion: h.desc || null,
           ts: h.ts,
           lineas: h.lineas
         })));
