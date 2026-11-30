@@ -337,7 +337,7 @@ export async function loadHistorial() {
     return (data || []).map(h => ({
       id: h.id,
       fecha: h.fecha,
-      descripcion: h.descripcion,
+      desc: h.descripcion || "",
       ts: h.ts,
       lineas: h.lineas || []
     }));
@@ -351,21 +351,27 @@ export async function syncHistorial(historial) {
   try {
     const { data: existing } = await supabase
       .from("historial")
-      .select("id, lineas");
+      .select("id, lineas, descripcion");
 
     const existingIds = new Set(existing?.map(h => h.id) || []);
     const newHistorial = historial.filter(h => !existingIds.has(h.id));
 
-    // Pedidos ya guardados cuyas líneas se corrigieron después: se actualizan sus lineas.
-    // Se compara el nº de correcciones (no el JSON completo: jsonb reordena claves).
+    // Pedidos ya guardados que difieren de la copia local:
+    //  · líneas corregidas después (se compara el nº de correcciones, no el JSON: jsonb reordena claves);
+    //  · descripción vacía en remoto (antes se enviaba un campo inexistente y quedaba en null).
     const nCorr = (lineas) => (lineas || []).reduce((s, l) => s + ((l && l.correcciones) || []).length, 0);
-    const remotas = new Map((existing || []).map(h => [h.id, nCorr(h.lineas)]));
-    for (const h of historial.filter(h => existingIds.has(h.id) && nCorr(h.lineas) !== remotas.get(h.id))) {
+    const remotas = new Map((existing || []).map(h => [h.id, h]));
+    for (const h of historial.filter(h => existingIds.has(h.id))) {
+      const r = remotas.get(h.id);
+      const cambios = {};
+      if (nCorr(h.lineas) !== nCorr(r.lineas)) cambios.lineas = h.lineas;
+      if ((h.desc || null) !== (r.descripcion || null)) cambios.descripcion = h.desc || null;
+      if (!Object.keys(cambios).length) continue;
       const { error } = await supabase
         .from("historial")
-        .update({ lineas: h.lineas })
+        .update(cambios)
         .eq("id", h.id);
-      if (error) console.warn("Error actualizando corrección de historial:", error);
+      if (error) console.warn("Error actualizando pedido del historial:", error);
     }
 
     if (newHistorial.length > 0) {
@@ -374,7 +380,7 @@ export async function syncHistorial(historial) {
         .insert(newHistorial.map(h => ({
           id: h.id,
           fecha: h.fecha,
-          descripcion: h.descripcion,
+          descripcion: h.desc || null,
           ts: h.ts,
           lineas: h.lineas
         })));
