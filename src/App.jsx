@@ -489,7 +489,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         const { reales } = viajesParaQueLeToque(bt, bateas, barcos, cierres, exclusiones);
         return {
           bateaId: bt.id, barcoId: bt.barcoId, barcoNombre: b?.nombre, poligonoNombre: pol?.nombre,
-          posicion: bt.posicion, viajesAcum: bt.viajesAcum, faltan: reales, resultado: "rechaza",
+          posicion: bt.posicion, viajesAcum: bt.viajesAcum, faltan: reales, resultado: "no_ofrecido",
         };
       }),
     });
@@ -519,7 +519,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         // Si sirvió consumiendo cupo acumulado y aún le queda, mantiene su posición
         // hasta agotarlo (no pierde el turno mientras recupera viajes del cierre).
         if (nuevoAcum === 0) rotaIds.add(a.bateaId);
-      } else {
+      } else if (a.resultado === "rechaza") {
+        // Solo cuenta el rechazo real del socio (marcado por la oficina).
+        // "no_ofrecido" (no hizo falta para cubrir el pedido) no toca nada.
         const b = arr[idx];
         let rech = b.rechazosAcum + 1;
         let acum = b.viajesAcum;
@@ -579,18 +581,19 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
   }
 
   const nSirven = pedidoActivo.asigs.filter((a) => a.resultado === "sirve").length;
-  const nRechazan = pedidoActivo.asigs.length - nSirven;
+  const nRechazan = pedidoActivo.asigs.filter((a) => a.resultado === "rechaza").length;
 
   return (
     <div className="fade-in">
       <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-start", justifyContent: "space-between", marginBottom: 8 }}>
         <div>
           <SectionTitle style={{ marginBottom: 4 }}>📦 Propuesta de pedido — {pedidoActivo.fecha}</SectionTitle>
-          <div style={{ fontSize: 13, color: C.textMid }}>{pedidoActivo.desc || "Marca cuáles sirven y cuáles rechazan; al confirmar se mueve la lista."}</div>
+          <div style={{ fontSize: 13, color: C.textMid }}>{pedidoActivo.desc || "Marca cuáles sirven y cuáles rechazan. Las que no toques quedan como «no ofrecido» y no cuentan como rechazo."}</div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <Btn small outline onClick={() => todas("sirve")} color={C.green}>Todas sirven</Btn>
           <Btn small outline onClick={() => todas("rechaza")} color={C.red}>Todas rechazan</Btn>
+          <Btn small outline onClick={() => todas("no_ofrecido")}>Desmarcar todas</Btn>
         </div>
       </div>
       <div style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${C.border}`, marginBottom: 16, marginTop: 12 }}>
@@ -627,7 +630,8 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
                         { r: "sirve", label: "SIRVE", col: C.green },
                         { r: "rechaza", label: "RECHAZA", col: C.red },
                       ].map(({ r, label, col }) => (
-                        <button key={r} onClick={() => upd(a.bateaId, r)}
+                        // Pulsar de nuevo la opción marcada la quita → «no ofrecido».
+                        <button key={r} onClick={() => upd(a.bateaId, a.resultado === r ? "no_ofrecido" : r)}
                           style={{ padding: "6px 14px", borderRadius: 8, border: "none",
                             background: a.resultado === r ? col : C.navy,
                             color: a.resultado === r ? "#fff" : C.textDim,
@@ -645,9 +649,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         <Btn outline onClick={() => setPedidoActivo(null)}>Cancelar</Btn>
         <Btn onClick={confirmar} color={C.green} disabled={nSirven === 0}>✓ Confirmar pedido</Btn>
         <span className="mono" style={{ fontSize: 13, color: C.textMid }}>
-          <strong style={{ color: C.green }}>{nSirven}</strong> sirven · <strong style={{ color: C.red }}>{nRechazan}</strong> rechazan
+          <strong style={{ color: C.green }}>{nSirven}</strong> sirven · <strong style={{ color: C.red }}>{nRechazan}</strong> rechazan · <span style={{ color: C.textDim }}>{pedidoActivo.asigs.length - nSirven - nRechazan} no ofrecidas</span>
         </span>
-        {nSirven === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Sin viajes (todas rechazaron).</span>}
+        {nSirven === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Marca al menos una que sirva para confirmar.</span>}
       </div>
     </div>
   );
