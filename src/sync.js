@@ -326,7 +326,7 @@ export async function loadHistorial() {
   try {
     const { data, error } = await supabase
       .from("historial")
-      .select("id, fecha, descripcion, ts, lineas")
+      .select("*")   // "*" para no fallar si aún no existe la columna rechazos
       .order("ts", { ascending: false });
 
     if (error) {
@@ -339,7 +339,8 @@ export async function loadHistorial() {
       fecha: h.fecha,
       descripcion: h.descripcion,
       ts: h.ts,
-      lineas: h.lineas || []
+      lineas: h.lineas || [],
+      rechazos: h.rechazos || []
     }));
   } catch (err) {
     console.warn("Error en loadHistorial:", err);
@@ -357,15 +358,21 @@ export async function syncHistorial(historial) {
     const newHistorial = historial.filter(h => !existingIds.has(h.id));
 
     if (newHistorial.length > 0) {
-      const { error } = await supabase
-        .from("historial")
-        .insert(newHistorial.map(h => ({
-          id: h.id,
-          fecha: h.fecha,
-          descripcion: h.descripcion,
-          ts: h.ts,
-          lineas: h.lineas
-        })));
+      const filas = newHistorial.map(h => ({
+        id: h.id,
+        fecha: h.fecha,
+        descripcion: h.descripcion,
+        ts: h.ts,
+        lineas: h.lineas,
+        rechazos: h.rechazos || []
+      }));
+      let { error } = await supabase.from("historial").insert(filas);
+      // Sin la migración 01_historial_rechazos la columna no existe: se guarda
+      // el pedido sin ella (los rechazos quedan solo en este navegador).
+      if (error && /rechazos/i.test(error.message || "")) {
+        console.warn("Columna historial.rechazos no existe: aplica supabase/migraciones/01_historial_rechazos.sql");
+        ({ error } = await supabase.from("historial").insert(filas.map(({ rechazos, ...f }) => f)));
+      }
 
       if (error) {
         console.warn("Error guardando historial:", error);

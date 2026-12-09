@@ -504,6 +504,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     if (!pedidoActivo) return;
     let arr = bateas.map((b) => ({ ...b }));
     const lineas = [];
+    const rechazos = [];   // registro permanente de cada rechazo de este pedido
     const rotaIds = new Set();
 
     pedidoActivo.asigs.forEach((a) => {
@@ -522,7 +523,13 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         const b = arr[idx];
         let rech = b.rechazosAcum + 1;
         let acum = b.viajesAcum;
-        if (acum > 0 && rech >= 3) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
+        const borrado = acum > 0 && rech >= 3;
+        rechazos.push({
+          barcoNombre: a.barcoNombre, barcoId: a.barcoId, poligonoNombre: a.poligonoNombre, bateaId: a.bateaId,
+          posicion: a.posicion, viajesAcum: b.viajesAcum, rechazosSeguidos: Math.min(rech, 3),
+          ...(borrado ? { acumuladoBorrado: true } : {}),
+        });
+        if (borrado) { acum = 0; rech = 0; } // 3 rechazos seguidos → pierde acumulado
         arr[idx] = { ...b, rechazosAcum: rech, viajesAcum: acum };
       }
     });
@@ -536,7 +543,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     if (pushUndo) pushUndo({ bateas, historial, label: `${pedidoActivo.fecha} · ${lineas.length} viaje(s)` });
 
     setBateas(arr);
-    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, ts: Date.now() }, ...h]);
+    setHistorial((h) => [{ id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazos, ts: Date.now() }, ...h]);
     setPedidoActivo(null);
   };
 
@@ -1022,6 +1029,10 @@ function TabHistorial({ historial }) {
     const detalle = [["Fecha", "Descripción", "Barco", "Polígono", "Viajes"]];
     filtrado.forEach((p) => p.lineas.forEach((l) => detalle.push([p.fecha, p.desc || "", l.barcoNombre, l.poligonoNombre || "", l.viajes])));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Historial");
+    const rech = [["Fecha", "Descripción", "Barco", "Polígono", "Posición", "Viajes acumulados", "Rechazos seguidos", "Acumulado borrado"]];
+    filtrado.forEach((p) => (p.rechazos || []).forEach((r) => rech.push([p.fecha, p.desc || "", r.barcoNombre, r.poligonoNombre || "", r.posicion ?? "",
+      r.viajesAcum || 0, r.rechazosSeguidos ?? "", r.acumuladoBorrado ? "Sí" : ""])));
+    if (rech.length > 1) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
     const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
     resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Por barco");
@@ -1095,6 +1106,14 @@ function TabHistorial({ historial }) {
                     <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "6px 12px", borderRadius: 8, background: "#0a2010", fontSize: 13 }}>
                       <span style={{ color: C.text }}>{l.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {l.poligonoNombre}</span></span>
                       <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.viajes} viaje{l.viajes !== 1 ? "s" : ""}</span>
+                    </div>
+                  ))}
+                  {(p.rechazos || []).map((r, i) => (
+                    <div key={`r${i}`} style={{ display: "flex", justifyContent: "space-between", padding: "6px 12px", borderRadius: 8, background: "#1f1010", fontSize: 13 }}>
+                      <span style={{ color: C.textMid }}>{r.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {r.poligonoNombre}</span></span>
+                      <span className="mono" style={{ color: C.red, fontWeight: 700, fontSize: 12 }}>
+                        ✗ rechaza{r.acumuladoBorrado ? " · acumulado borrado" : r.viajesAcum > 0 ? ` · ${r.rechazosSeguidos}/3 con acumulado` : ""}
+                      </span>
                     </div>
                   ))}
                 </div>
