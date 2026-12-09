@@ -3,7 +3,7 @@ import * as XLSX from "xlsx";
 import html2canvas from "html2canvas";
 import {
   listarBarcos, entrarOficinista, entrarPatron, cerrarSesion,
-  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cambiarPassOficinista, cambiarPinBarco,
+  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cargarRechazos, guardarRechazos, cambiarPassOficinista, cambiarPinBarco,
   contarBarcosSinPin,
 } from "./supabaseClient";
 
@@ -127,6 +127,10 @@ const podarFotos = (historial) => {
 const paqueteRecalculo = (historial) =>
   historial.filter((p) => p.foto && p.dec)
     .map((p) => ({ id: p.id, recalculo: { foto: p.foto, dec: p.dec, rechazadas: p.rechazadas || [] } }));
+
+// Registro permanente de rechazos (columna historial.rechazos, migración 04). Solo pedidos que lo tienen.
+const paqueteRechazos = (historial) =>
+  historial.filter((p) => Array.isArray(p.rechazos)).map((p) => ({ id: p.id, rechazos: p.rechazos }));
 
 // Lleva a `estado` los cambios hechos FUERA de los pedidos (flota, reaperturas de cierres, correcciones
 // aproximadas) que hay entre `esperado` (lo que dejó un pedido) y `real` (lo que había antes del siguiente).
@@ -701,6 +705,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     [bateas, barcos, cierres, exclusiones]
   );
 
+  const resultadoInicial = (a) => (a.media && a.mediaSalta ? "salta" : "no_ofrecido");
   const iniciar = () => {
     setPedidoActivo({
       fecha, desc,
@@ -712,8 +717,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
           bateaId: bt.id, barcoId: bt.barcoId, barcoNombre: b?.nombre, poligonoNombre: pol?.nombre,
           posicion: bt.posicion, viajesAcum: bt.viajesAcum, faltan: reales,
           media: !!bt.media, mediaSalta: !!bt.mediaSalta,
+          // Por defecto "no_ofrecido": no hizo falta para cubrir el pedido y no cuenta como rechazo.
           // Una media batea en turno de salto no sirve: por defecto "salta".
-          resultado: bt.media && bt.mediaSalta ? "salta" : "rechaza",
+          resultado: resultadoInicial(bt),
         };
       }),
     });
@@ -725,7 +731,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     setPedidoActivo((p) => ({
       ...p,
       asigs: p.asigs.map((a) =>
-        a.media && a.mediaSalta ? { ...a, resultado: resultado === "sirve" ? "salta" : resultado } : { ...a, resultado }
+        a.media && a.mediaSalta
+          ? { ...a, resultado: resultado === "sirve" || resultado === "no_ofrecido" ? "salta" : resultado }
+          : { ...a, resultado }
       ),
     }));
 
@@ -734,9 +742,20 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
     const dec = {
       s: pedidoActivo.asigs.filter((a) => a.resultado === "sirve").map((a) => a.bateaId),
       j: pedidoActivo.asigs.filter((a) => a.resultado === "salta").map((a) => a.bateaId), // media batea que salta turno
-      r: pedidoActivo.asigs.filter((a) => a.resultado !== "sirve" && a.resultado !== "salta").map((a) => a.bateaId),
+      // Solo el RECHAZA marcado por la oficina cuenta; "no_ofrecido" no toca la batea.
+      r: pedidoActivo.asigs.filter((a) => a.resultado === "rechaza").map((a) => a.bateaId),
     };
     const { bateas: arr, info, rechazadas } = aplicarPedido(bateas, dec);
+    // Registro permanente de cada rechazo del socio (no se poda como las fotos).
+    const rechazos = pedidoActivo.asigs.filter((a) => a.resultado === "rechaza").map((a) => {
+      const r = rechazadas.find((x) => x.bateaId === a.bateaId) || {};
+      return {
+        bateaId: a.bateaId, barcoId: a.barcoId, barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre,
+        posicion: a.posicion, viajesAcum: r.acumPrev ?? a.viajesAcum ?? 0,
+        rechazosSeguidos: Math.min((r.rechPrev ?? 0) + 1, 3),
+        ...(r.perdioAcum ? { acumuladoBorrado: true } : {}),
+      };
+    });
     const lineas = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && info[a.bateaId]).map((a) => ({
       barcoNombre: a.barcoNombre, poligonoNombre: a.poligonoNombre, viajes: 1,
       bateaId: a.bateaId, barcoId: a.barcoId, ...info[a.bateaId],
@@ -747,7 +766,7 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
 
     setBateas(arr);
     setHistorial((h) => podarFotos([{
-      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, ts: Date.now(),
+      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazadas, rechazos, ts: Date.now(),
       foto: fotoLista(bateas), dec, // para recalcular con exactitud si se corrige este pedido
     }, ...h]));
     setPedidoActivo(null);
@@ -787,17 +806,19 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
   const nSirven = pedidoActivo.asigs.filter((a) => a.resultado === "sirve" && !(a.media && a.mediaSalta)).length;
   const nSalta = pedidoActivo.asigs.filter((a) => a.resultado === "salta").length;
   const nRechazan = pedidoActivo.asigs.filter((a) => a.resultado === "rechaza").length;
+  const nNoOfrecido = pedidoActivo.asigs.filter((a) => a.resultado === "no_ofrecido").length;
 
   return (
     <div className="fade-in">
       <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-start", justifyContent: "space-between", marginBottom: 8 }}>
         <div>
           <SectionTitle style={{ marginBottom: 4 }}>📦 Propuesta de pedido — {pedidoActivo.fecha}</SectionTitle>
-          <div style={{ fontSize: 13, color: C.textMid }}>{pedidoActivo.desc || "Marca cuáles sirven y cuáles rechazan; al confirmar se mueve la lista."}</div>
+          <div style={{ fontSize: 13, color: C.textMid }}>{pedidoActivo.desc || "Marca cuáles sirven y cuáles rechazan. Las que no toques quedan como «no ofrecida» y no cuentan como rechazo."}</div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <Btn small outline onClick={() => todas("sirve")} color={C.green}>Todas sirven</Btn>
           <Btn small outline onClick={() => todas("rechaza")} color={C.red}>Todas rechazan</Btn>
+          <Btn small outline onClick={() => todas("no_ofrecido")}>Desmarcar todas</Btn>
         </div>
       </div>
       <div style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${C.border}`, marginBottom: 16, marginTop: 12 }}>
@@ -835,7 +856,8 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
                         ? [{ r: "salta", label: "½ SALTA", col: C.violet }, { r: "rechaza", label: "RECHAZA", col: C.red }]
                         : [{ r: "sirve", label: "SIRVE", col: C.green }, { r: "rechaza", label: "RECHAZA", col: C.red }]
                       ).map(({ r, label, col }) => (
-                        <button key={r} onClick={() => upd(a.bateaId, r)}
+                        // Pulsar de nuevo la opción marcada la quita (vuelve a «no ofrecido»).
+                        <button key={r} onClick={() => upd(a.bateaId, a.resultado === r && r !== "salta" ? resultadoInicial(a) : r)}
                           style={{ padding: "6px 14px", borderRadius: 8, border: "none",
                             background: a.resultado === r ? col : C.navy,
                             color: a.resultado === r ? "#fff" : C.textDim,
@@ -855,8 +877,9 @@ function TabPedido({ bateas, barcos, poligonos, cierres, exclusiones, setBateas,
         <span className="mono" style={{ fontSize: 13, color: C.textMid }}>
           <strong style={{ color: C.green }}>{nSirven}</strong> sirven · <strong style={{ color: C.red }}>{nRechazan}</strong> rechazan
           {nSalta > 0 && <> · <strong style={{ color: C.violet }}>{nSalta}</strong> ½ saltan</>}
+          {nNoOfrecido > 0 && <> · <span style={{ color: C.textDim }}>{nNoOfrecido} no ofrecidas</span></>}
         </span>
-        {nSirven === 0 && nSalta === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Sin viajes (todas rechazaron).</span>}
+        {nSirven === 0 && nSalta === 0 && <span style={{ fontSize: 12, color: C.textDim }}>Marca al menos una que sirva para confirmar.</span>}
       </div>
     </div>
   );
@@ -1368,12 +1391,23 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
       correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.dePoligono || "", c.aBarco, c.aPoligono || "", c.motivo, c.autor, c.metodo || "aproximado"]));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
     }
+    if (rechazosFiltrados.length) {
+      const rech = [["Fecha pedido", "Descripción", "Barco", "Polígono", "Posición", "Viajes acumulados", "Rechazos seguidos", "Acumulado borrado"]];
+      rechazosFiltrados.forEach(({ pedido, r }) => rech.push([pedido.fecha, pedido.desc || "", r.barcoNombre, r.poligonoNombre || "", r.posicion ?? "",
+        r.viajesAcum || 0, r.rechazosSeguidos ?? "", r.acumuladoBorrado ? "Sí" : ""]));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
+    }
     const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
     resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_viajes_fabrica${sufijo}.xlsx`);
   };
+
+  const rechazosFiltrados = useMemo(
+    () => filtrado.flatMap((pedido) => (pedido.rechazos || []).map((r) => ({ pedido, r }))),
+    [filtrado]
+  );
 
   const correccionesFiltradas = useMemo(
     () => filtrado.flatMap((pedido) => pedido.lineas.flatMap((l) => (l.correcciones || []).map((c) => ({ pedido, c }))))
@@ -1410,12 +1444,12 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
             <Input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} />
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            {["pedidos", "barcos", "correcciones"].map((v) => (
+            {["pedidos", "barcos", "rechazos", "correcciones"].map((v) => (
               <button key={v} onClick={() => setVista(v)} style={{
                 padding: "8px 14px", borderRadius: 8, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 700, fontFamily: "'Barlow', sans-serif",
                 background: vista === v ? C.blue : C.navy, color: vista === v ? "#fff" : C.textMid,
-              }}>{v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : `Correcciones (${correccionesFiltradas.length})`}</button>
+              }}>{v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : v === "rechazos" ? `Rechazos (${rechazosFiltrados.length})` : `Correcciones (${correccionesFiltradas.length})`}</button>
             ))}
           </div>
           {(desde || hasta) && <Btn small outline onClick={() => { setDesde(""); setHasta(""); }}>✕ Limpiar</Btn>}
@@ -1469,10 +1503,39 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
                       </div>
                     );
                   })}
+                  {(p.rechazos || []).map((r, i) => (
+                    <div key={`r${i}`} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 12px", borderRadius: 8, background: "#1f1010", fontSize: 13 }}>
+                      <span style={{ color: C.textMid }}>{r.barcoNombre} <span style={{ color: C.textDim, fontSize: 11 }}>· {r.poligonoNombre}</span></span>
+                      <span className="mono" style={{ color: C.red, fontWeight: 700, fontSize: 12 }}>
+                        ✗ rechaza{r.acumuladoBorrado ? " · acumulado borrado" : r.viajesAcum > 0 ? ` · ${r.rechazosSeguidos}/3 con acumulado` : ""}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </Card>
             );
           })}
+        </div>
+      )}
+
+      {vista === "rechazos" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {rechazosFiltrados.length === 0 && <div style={{ textAlign: "center", padding: 40, color: C.textDim }}>Sin rechazos registrados en el periodo seleccionado</div>}
+          {rechazosFiltrados.map(({ pedido, r }, i) => (
+            <Card key={i} style={{ padding: "12px 16px", borderColor: `${C.red}60` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <strong>{r.barcoNombre}</strong> <span style={{ color: C.textDim, fontSize: 11 }}>· {r.poligonoNombre} · pedido {pedido.fecha}{pedido.desc ? ` · ${pedido.desc}` : ""}</span>
+                </span>
+                {r.posicion != null && <span className="mono" style={{ fontSize: 11, color: C.textDim }}>pos. {r.posicion}</span>}
+              </div>
+              {r.viajesAcum > 0 && (
+                <div style={{ fontSize: 12, color: r.acumuladoBorrado ? C.red : C.textMid, marginTop: 4 }}>
+                  Con {r.viajesAcum} viaje{r.viajesAcum !== 1 ? "s" : ""} acumulado{r.viajesAcum !== 1 ? "s" : ""} · {r.acumuladoBorrado ? "3.er rechazo seguido: acumulado borrado" : `${r.rechazosSeguidos}/3 rechazos seguidos`}
+                </div>
+              )}
+            </Card>
+          ))}
         </div>
       )}
 
@@ -2005,6 +2068,7 @@ export default function App() {
   const [offline, setOffline] = useState(false);
   const skipSave = useRef(false); // evita re-guardar justo después de cargar de Supabase
   const recalculoEnviado = useRef(null); // último juego de fotos de recálculo guardado en Supabase
+  const rechazosEnviado = useRef(null);  // último registro de rechazos guardado en Supabase
 
   // Aplica un estado completo recibido (de Supabase o de la caché local).
   const aplicarEstado = (s) => {
@@ -2033,6 +2097,14 @@ export default function App() {
             const porId = new Map(rec.map((r) => [r.id, r.recalculo]));
             remoto.historial = (remoto.historial || []).map((p) => (porId.has(p.id) ? { ...p, ...porId.get(p.id) } : p));
             recalculoEnviado.current = JSON.stringify(paqueteRecalculo(remoto.historial));
+          }
+          // Registro de rechazos (solo oficina, migración 04).
+          const rech = await cargarRechazos();
+          if (cancelado) return;
+          if (rech) {
+            const porId = new Map(rech.map((r) => [r.id, r.rechazos]));
+            remoto.historial = (remoto.historial || []).map((p) => (porId.has(p.id) ? { ...p, rechazos: porId.get(p.id) } : p));
+            rechazosEnviado.current = JSON.stringify(paqueteRechazos(remoto.historial));
           }
           skipSave.current = true;
           aplicarEstado(remoto);
@@ -2064,7 +2136,7 @@ export default function App() {
     if (role !== "oficinista") return;
     const t = setTimeout(() => {
       // Las fotos de recálculo no viajan en el estado (el servidor las ignora): van aparte, solo si cambian.
-      const historialLigero = historial.map(({ foto, dec, rechazadas, ...p }) => p);
+      const historialLigero = historial.map(({ foto, dec, rechazadas, rechazos, ...p }) => p);
       guardarEstado({ poligonos, barcos, bateas, cierres, exclusiones, historial: historialLigero })
         .then(() => {
           setOffline(false);
@@ -2073,6 +2145,11 @@ export default function App() {
           const firma = JSON.stringify(paquete);
           if (firma !== recalculoEnviado.current) {
             guardarRecalculo(paquete).then((ok) => { if (ok) recalculoEnviado.current = firma; });
+          }
+          const paqRech = paqueteRechazos(historial);
+          const firmaRech = JSON.stringify(paqRech);
+          if (firmaRech !== rechazosEnviado.current) {
+            guardarRechazos(paqRech).then((ok) => { if (ok) rechazosEnviado.current = firmaRech; });
           }
           if (barcos.some((b) => b.pin)) {
             skipSave.current = true;
@@ -2142,6 +2219,8 @@ export default function App() {
       metodo: exacto ? "exacto" : "aproximado",
       ...(exacto ? { pedidosRecalculados: exacto.nPosteriores + 1 } : {}),
     };
+    // Si la batea correcta figuraba como rechazo en este pedido, deja de serlo.
+    const sinRechazoC = (p) => (Array.isArray(p.rechazos) ? { rechazos: p.rechazos.filter((r) => r.bateaId !== correctaId) } : {});
     const nuevaLinea = {
       ...linea,
       barcoNombre: barcoC?.nombre, poligonoNombre: polC?.nombre, bateaId: correctaId, barcoId: bc.barcoId,
@@ -2154,7 +2233,7 @@ export default function App() {
       // 2) Sin fotos (pedido antiguo): compensación aproximada sobre la lista actual.
       setBateas(aplicarCorreccion(bateas, linea, pedido, erroneaId, correctaId));
       setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
-        ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+        ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)), ...sinRechazoC(p),
       })));
       return;
     }
@@ -2166,7 +2245,7 @@ export default function App() {
       const lineas = p.lineas
         .map((l, i) => (p.id === pedidoId && i === lineaIdx ? nuevaLinea : l))
         .map((l) => (l.bateaId && act.info[l.bateaId] ? { ...l, ...act.info[l.bateaId] } : l));
-      return { ...p, lineas, foto: act.foto, dec: act.dec, rechazadas: act.rechazadas };
+      return { ...p, lineas, foto: act.foto, dec: act.dec, rechazadas: act.rechazadas, ...(p.id === pedidoId ? sinRechazoC(p) : {}) };
     }));
   };
 

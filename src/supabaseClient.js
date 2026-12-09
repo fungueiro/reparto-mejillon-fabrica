@@ -85,6 +85,23 @@ export async function guardarRecalculo(lista) {
   return true;
 }
 
+/* ── REGISTRO DE RECHAZOS DE LOS SOCIOS (migración 04) ──────────
+   Solo oficina. Sin la migración la RPC no existe: se devuelve null/false
+   y los rechazos quedan solo en la caché local de este navegador. */
+export async function cargarRechazos() {
+  if (!sesion || sesion.rol !== "oficinista") return null;
+  const { data, error } = await supabase.rpc("cargar_rechazos", { p_pass: sesion.pass });
+  if (error) { console.warn("Registro de rechazos no disponible:", error.message); return null; }
+  return data || [];
+}
+
+export async function guardarRechazos(lista) {
+  if (!sesion || sesion.rol !== "oficinista") return false;
+  const { error } = await supabase.rpc("guardar_rechazos", { p_pass: sesion.pass, p_data: lista });
+  if (error) { console.warn("No se guardó el registro de rechazos:", error.message); return false; }
+  return true;
+}
+
 /* ── CONTRASEÑA Y PINS ──────────────────────────────────────── */
 
 export async function cambiarPassOficinista(actual, nueva) {
