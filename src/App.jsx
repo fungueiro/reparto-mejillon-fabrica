@@ -2221,9 +2221,12 @@ export default function App() {
   const skipSave = useRef(false); // evita re-guardar justo después de cargar de Supabase
   const recalculoEnviado = useRef(null); // último juego de fotos de recálculo guardado en Supabase
   const rechazosEnviado = useRef(null);  // último registro de rechazos guardado en Supabase
+  // true si en memoria hay un estado parcial de socio (migración 06): nunca se guarda.
+  const estadoParcial = useRef(false);
 
   // Aplica un estado completo recibido (de Supabase o de la caché local).
   const aplicarEstado = (s) => {
+    estadoParcial.current = !!s._soloBarco;
     if (s.poligonos) setPoligonos(s.poligonos);
     if (s.barcos) setBarcos(s.barcos);
     if (s.bateas) setBateas(s.bateas);
@@ -2282,10 +2285,15 @@ export default function App() {
     if (!loaded) return;
     try {
       const sinPines = barcos.map(({ pin, ...b }) => b);
-      localStorage.setItem("fabrica-state", JSON.stringify({ poligonos, barcos: sinPines, bateas, cierres, exclusiones, historial }));
+      // Solo la oficina guarda caché local; el navegador del socio no conserva datos de otros barcos.
+      if (role === "oficinista" && !estadoParcial.current) {
+        localStorage.setItem("fabrica-state", JSON.stringify({ poligonos, barcos: sinPines, bateas, cierres, exclusiones, historial }));
+      } else if (role === "patron") {
+        localStorage.removeItem("fabrica-state");
+      }
     } catch (_) {}
     if (skipSave.current) { skipSave.current = false; return; }
-    if (role !== "oficinista") return;
+    if (role !== "oficinista" || estadoParcial.current) return;
     const t = setTimeout(() => {
       // Las fotos de recálculo no viajan en el estado (el servidor las ignora): van aparte, solo si cambian.
       const historialLigero = historial.map(({ foto, dec, rechazadas, rechazos, ...p }) => p);
