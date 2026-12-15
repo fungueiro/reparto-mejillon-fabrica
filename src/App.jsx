@@ -704,30 +704,34 @@ function TabLista({ historial = [], ...props }) {
   );
 }
 
-function ListaReparto({ bateas, barcos, poligonos, cierres, exclusiones, fechaLista = null }) {
+/* soloLectura (vista del socio): sin imprimir y sin datos de cierres por toxina
+   ni acumulados de los demás barcos. */
+function ListaReparto({ bateas, barcos, poligonos, cierres, exclusiones, fechaLista = null, soloLectura = false }) {
   const rows = bateas.map((bt) => {
     const b = barcos.find((x) => x.id === bt.barcoId);
     const pol = poligonos.find((p) => p.id === bt.poligonoId);
-    const enCierre = poligonoCerrado(bt.poligonoId, cierres);
+    const cerrado = poligonoCerrado(bt.poligonoId, cierres);
+    const enCierre = !soloLectura && cerrado;
     const excl = barcoExcluido(bt.barcoId, exclusiones);
     const { reales, posibles } = viajesParaQueLeToque(bt, bateas, barcos, cierres, exclusiones);
-    const tipo = enCierre ? "cierre" : excl ? "excluido" : reales === 0 ? "le_toca" : "en_espera";
+    const leToca = reales === 0 && !cerrado;
+    const tipo = enCierre ? "cierre" : excl ? "excluido" : leToca ? "le_toca" : "en_espera";
     return {
       _key: bt.id,
-      pos: <span className="mono cond" style={{ fontSize: 18, fontWeight: 800, color: enCierre ? C.red : excl ? C.textDim : reales === 0 ? C.accentL : C.blue }}>{bt.posicion}</span>,
+      pos: <span className="mono cond" style={{ fontSize: 18, fontWeight: 800, color: enCierre ? C.red : excl ? C.textDim : leToca ? C.accentL : C.blue }}>{bt.posicion}</span>,
       barco: (
         <div>
           <div style={{ fontWeight: 600, color: excl || enCierre ? C.textMid : C.text }}>
             {b?.nombre}
             {bt.media && <span style={{ marginLeft: 6, fontSize: 10, color: C.violet, fontWeight: 800 }} title="Media batea: sirve una vez de cada dos">½{bt.mediaSalta ? " salta" : ""}</span>}
           </div>
-          {bt.viajesAcum > 0 && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ {bt.viajesAcum} viaje(s) acumulado(s)</span>}
+          {!soloLectura && bt.viajesAcum > 0 && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ {bt.viajesAcum} viaje(s) acumulado(s)</span>}
         </div>
       ),
       poligono: <span style={{ fontSize: 12, color: C.textMid }}>{pol?.nombre}</span>,
       faltan: (
         <div style={{ textAlign: "right" }}>
-          <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: excl || enCierre ? C.textDim : reales === 0 ? C.green : C.text }}>
+          <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: excl || enCierre ? C.textDim : leToca ? C.green : C.text }}>
             {reales === 0 ? "—" : reales.toLocaleString()}
           </div>
           {posibles !== reales && (
@@ -747,8 +751,10 @@ function ListaReparto({ bateas, barcos, poligonos, cierres, exclusiones, fechaLi
           <span className="mono" style={{ fontSize: 12, color: C.textDim, background: C.navy, padding: "4px 12px", borderRadius: 20, border: `1px solid ${C.border}` }}>
             {bateas.length} posiciones · 1 batea = 1 viaje
           </span>
+          {!soloLectura && <>
           <Btn small outline onClick={() => imprimirLista(bateas, barcos, poligonos, cierres, exclusiones, fechaLista)} color={C.navy}>🖨️ Imprimir / PDF</Btn>
           <Btn small onClick={() => descargarImagen(bateas, barcos, poligonos, cierres, exclusiones, fechaLista)} color={C.green}>📷 Imagen</Btn>
+          </>}
         </div>
       </div>
       <DataTable
@@ -2216,6 +2222,7 @@ export default function App() {
   const [tab, setTab] = useState("lista");
   const [role, setRole] = useState(null);
   const [patronBarcoId, setPatronBarcoId] = useState(null);
+  const [vistaSocio, setVistaSocio] = useState("posicion"); // socio: "posicion" | "lista"
   const [loaded, setLoaded] = useState(false);
   const [offline, setOffline] = useState(false);
   const skipSave = useRef(false); // evita re-guardar justo después de cargar de Supabase
@@ -2442,11 +2449,27 @@ export default function App() {
           <header style={{ background: "#0a1520", borderBottom: `1px solid ${C.border}`, padding: "0 20px", display: "flex", alignItems: "center", gap: 12, height: 52 }}>
             <AnchorLogo size={28} />
             <div className="cond" style={{ fontSize: 16, fontWeight: 800, color: C.text, flex: 1 }}>{barco?.nombre}</div>
-            <button onClick={() => { cerrarSesion(); setRole(null); setPatronBarcoId(null); setLoaded(false); }}
+            <button onClick={() => { cerrarSesion(); setRole(null); setPatronBarcoId(null); setVistaSocio("posicion"); setLoaded(false); }}
               style={{ background: "transparent", border: `1px solid ${C.border2}`, color: C.textMid, padding: "5px 12px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}>Cerrar sesión</button>
           </header>
-          <main style={{ maxWidth: 640, margin: "0 auto", padding: "24px 20px" }}>
-            <VistaSocio barcos={barcos} bateas={bateas} poligonos={poligonos} cierres={cierres} exclusiones={exclusiones} barcoId={patronBarcoId} />
+          {/* Socio: su posición o la lista completa (solo lectura) */}
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", padding: "14px 20px 0" }}>
+            {[["posicion", "👤 Mi Posición"], ["lista", "📋 Lista completa"]].map(([k, t]) => (
+              <button key={k} onClick={() => setVistaSocio(k)} style={{
+                padding: "6px 16px", borderRadius: 20, cursor: "pointer", fontSize: 12, fontWeight: 700,
+                border: `1px solid ${vistaSocio === k ? C.accent : C.border2}`,
+                background: vistaSocio === k ? `${C.accent}20` : "transparent",
+                color: vistaSocio === k ? C.accentL : C.textMid,
+              }}>{t}</button>
+            ))}
+          </div>
+          <main style={{ maxWidth: vistaSocio === "lista" ? 900 : 640, margin: "0 auto", padding: "24px 20px" }}>
+            {vistaSocio === "lista" ? (
+              <ListaReparto bateas={[...bateas].sort((a, b) => a.posicion - b.posicion)} barcos={barcos} poligonos={poligonos}
+                cierres={cierres} exclusiones={exclusiones} soloLectura />
+            ) : (
+              <VistaSocio barcos={barcos} bateas={bateas} poligonos={poligonos} cierres={cierres} exclusiones={exclusiones} barcoId={patronBarcoId} />
+            )}
           </main>
         </div>
       </>
