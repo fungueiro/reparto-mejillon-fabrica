@@ -1434,8 +1434,11 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
   const resumenPorBarco = useMemo(() => {
     const mapa = {};
     filtrado.forEach((p) => p.lineas.forEach((l) => {
-      const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { viajes: 0, porPedido: new Map() });
+      const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { viajes: 0, normales: 0, barcoId: l.barcoId, porPedido: new Map() });
       d.viajes += l.viajes;
+      // Un viaje que NO rota la batea (rota === false) sale del acumulado de un cierre: no cuenta para las vueltas.
+      if (l.rota !== false) d.normales += l.viajes;
+      if (!d.barcoId && l.barcoId) d.barcoId = l.barcoId;
       const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, viajes: 0, poligonos: new Set(), corregido: false };
       e.viajes += l.viajes;
       if (l.poligonoNombre) e.poligonos.add(l.poligonoNombre);
@@ -1445,10 +1448,15 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
     return Object.entries(mapa)
       .map(([nombre, d]) => {
         const lista = [...d.porPedido.values()].sort((a, b) => (b.fecha || "").localeCompare(a.fecha || "") || b.ts - a.ts);
-        return [nombre, { viajes: d.viajes, pedidos: lista.length, lista }];
+        // Vueltas = viajes normales ÷ bateas del barco (una media batea cuenta 0,5: sirve una vuelta de cada dos).
+        const b = barcos.find((x) => x.id === d.barcoId) || barcos.find((x) => x.nombre === nombre);
+        const eq = b ? bateas.filter((bt) => bt.barcoId === b.id).reduce((s, bt) => s + (bt.media ? 0.5 : 1), 0) : 0;
+        const vueltas = eq > 0 ? d.normales / eq : null;
+        return [nombre, { viajes: d.viajes, pedidos: lista.length, lista, vueltas }];
       })
       .sort((a, b) => b[1].viajes - a[1].viajes);
-  }, [filtrado]);
+  }, [filtrado, barcos, bateas]);
+  const fmtVueltas = (v) => (v == null ? "—" : v.toLocaleString("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
   const [barcoAbierto, setBarcoAbierto] = useState(null);
 
   const exportarExcel = () => {
@@ -1472,8 +1480,9 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
         r.viajesAcum || 0, r.rechazosSeguidos ?? "", r.acumuladoBorrado ? "Sí" : ""]));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
     }
-    const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido"]];
-    resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10]));
+    const resumen = [["Barco", "Total viajes", "Nº pedidos", "Media viajes/pedido", "Vueltas"]];
+    resumenPorBarco.forEach(([nombre, d]) => resumen.push([nombre, d.viajes, d.pedidos, Math.round((d.viajes / d.pedidos) * 10) / 10,
+      d.vueltas == null ? "" : Math.round(d.vueltas * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_viajes_fabrica${sufijo}.xlsx`);
@@ -1647,7 +1656,7 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr>
-                {["Barco", "Total viajes", "Nº pedidos", "Media/pedido"].map((h) => (
+                {["Barco", "Total viajes", "Nº pedidos", "Media/pedido", "Vueltas"].map((h) => (
                   <th key={h} style={{ background: "#0a1520", color: C.textDim, padding: "10px 16px", textAlign: h === "Barco" ? "left" : "right",
                     fontSize: 10, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase",
                     fontFamily: "'Barlow Condensed', sans-serif", borderBottom: `1px solid ${C.border}` }}>{h}</th>
@@ -1655,7 +1664,7 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
               </tr>
             </thead>
             <tbody>
-              {resumenPorBarco.length === 0 && <tr><td colSpan={4} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>}
+              {resumenPorBarco.length === 0 && <tr><td colSpan={5} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>}
               {resumenPorBarco.map(([nombre, d], i) => {
                 const abierto = barcoAbierto === nombre;
                 return (
@@ -1668,10 +1677,12 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.viajes}</td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round((d.viajes / d.pedidos) * 10) / 10}</td>
+                      <td className="mono" title="Viajes normales (sin acumulado de cierres) ÷ bateas del barco (media batea = 0,5), en el periodo filtrado"
+                        style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{fmtVueltas(d.vueltas)}</td>
                     </tr>
                     {abierto && (
                       <tr style={{ background: C.bg, borderBottom: `1px solid ${C.border}` }}>
-                        <td colSpan={4} style={{ padding: "8px 16px 14px 34px" }}>
+                        <td colSpan={5} style={{ padding: "8px 16px 14px 34px" }}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                             {d.lista.map((e) => (
                               <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : "#0a2010", fontSize: 13 }}>
