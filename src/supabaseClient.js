@@ -102,6 +102,14 @@ export async function guardarRechazos(lista) {
   return true;
 }
 
+// Socio: solo los rechazos de SU barco (migración 05). Sin la migración devuelve null.
+export async function cargarRechazosPatron() {
+  if (!sesion || sesion.rol !== "patron") return null;
+  const { data, error } = await supabase.rpc("cargar_rechazos_patron", { p_barco_id: sesion.barcoId, p_pin: sesion.pin });
+  if (error) { console.warn("Rechazos del barco no disponibles:", error.message); return null; }
+  return data || [];
+}
+
 /* ── CONTRASEÑA Y PINS ──────────────────────────────────────── */
 
 export async function cambiarPassOficinista(actual, nueva) {

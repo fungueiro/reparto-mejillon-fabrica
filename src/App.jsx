@@ -3,7 +3,7 @@ import * as XLSX from "xlsx";
 import html2canvas from "html2canvas";
 import {
   listarBarcos, entrarOficinista, entrarPatron, cerrarSesion,
-  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cargarRechazos, guardarRechazos, cambiarPassOficinista, cambiarPinBarco,
+  cargarEstado, guardarEstado, cargarRecalculo, guardarRecalculo, cargarRechazos, guardarRechazos, cargarRechazosPatron, cambiarPassOficinista, cambiarPinBarco,
   contarBarcosSinPin,
 } from "./supabaseClient";
 
@@ -1734,6 +1734,13 @@ function TabHistorial({ historial, bateas, barcos, poligonos, bloqueado, onCorre
 function VistaSocio({ barcos, bateas, poligonos, cierres, exclusiones, barcoId }) {
   const barco = barcos.find((b) => b.id === barcoId);
   const misBateas = bateas.filter((b) => b.barcoId === barcoId);
+  // Mis rechazos: el servidor devuelve SOLO los de este barco (migración 05).
+  const [misRechazos, setMisRechazos] = useState(null);
+  useEffect(() => {
+    let cancelado = false;
+    cargarRechazosPatron().then((r) => { if (!cancelado) setMisRechazos(r); });
+    return () => { cancelado = true; };
+  }, [barcoId]);
 
   return (
     <div className="fade-in">
@@ -1804,7 +1811,46 @@ function VistaSocio({ barcos, bateas, poligonos, cierres, exclusiones, barcoId }
             })}
         </div>
       )}
+      {barco && misRechazos && <MisRechazos lista={misRechazos} bateas={misBateas} />}
     </div>
+  );
+}
+
+// Rechazos de ESTE barco (uno por batea y pedido), del más reciente al más antiguo.
+function MisRechazos({ lista, bateas }) {
+  const filas = lista.flatMap((p) => (p.rechazos || []).map((r) => ({ p, r })));
+  const total = filas.length;
+  const enRiesgo = bateas.filter((b) => b.viajesAcum > 0 && b.rechazosAcum > 0);
+  return (
+    <Card style={{ marginTop: 20 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+        <span className="cond" style={{ fontSize: 18, fontWeight: 700, color: C.text }}>✗ Mis rechazos</span>
+        <span className="mono" style={{ fontSize: 13, fontWeight: 700, color: total ? C.red : C.textDim }}>{total}</span>
+      </div>
+      {enRiesgo.map((b) => (
+        <div key={b.id} style={{ fontSize: 12, color: C.red, marginBottom: 6 }}>
+          Batea en posición {b.posicion}: {b.viajesAcum} viaje(s) acumulado(s) y <strong className="mono">{Math.min(b.rechazosAcum, 3)}/3</strong> rechazos seguidos. Al 3.º se pierde el acumulado.
+        </div>
+      ))}
+      {total === 0
+        ? <div style={{ fontSize: 13, color: C.textDim }}>Sin rechazos registrados.</div>
+        : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {filas.map(({ p, r }, i) => (
+              <div key={i} style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: "#1f1010", fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <span className="mono" style={{ fontWeight: 700 }}>{p.fecha}</span>
+                  {p.desc && <span style={{ marginLeft: 10, color: C.textMid }}>{p.desc}</span>}
+                  {r.poligonoNombre && <span style={{ marginLeft: 8, color: C.textDim, fontSize: 11 }}>· {r.poligonoNombre}</span>}
+                </span>
+                <span className="mono" style={{ fontSize: 12, color: C.red, fontWeight: 700 }}>
+                  rechazado{r.acumuladoBorrado ? " · acumulado borrado" : r.viajesAcum > 0 ? ` · ${r.rechazosSeguidos}/3` : ""}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+    </Card>
   );
 }
 
