@@ -438,7 +438,8 @@ const TH = "background:#1a3a5c;color:#fff;padding:8px 10px;text-align:left;font-
 
 // `bateas` = posiciones a pintar; `todas` = lista completa (para calcular los
 // viajes que faltan aunque se pinte solo una parte); `parte` = {i, n} o null.
-function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImage, todas = bateas, parte = null) {
+function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImage, todas = bateas, parte = null, fechaLista = null) {
+  const cuando = fechaLista ? `lista del ${fechaLista}` : hoy();
   const filas = bateas.map((bt, i) => {
     const b = barcos.find((x) => x.id === bt.barcoId);
     const pol = poligonos.find((p) => p.id === bt.poligonoId);
@@ -460,7 +461,7 @@ function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImag
     </tr>`;
   }).join("");
   return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
-    <title>Lista de Reparto de Viajes — ${hoy()}</title>
+    <title>Lista de Reparto de Viajes — ${cuando}</title>
     <style>
       body { font-family: Arial, sans-serif; font-size: 13px; color:#000; margin:${forImage ? "0" : "20px"}; ${forImage ? "width:720px;padding:24px;background:#fff;" : ""} }
       h1 { font-size:18px; margin-bottom:2px; color:#1a3a5c; }
@@ -472,7 +473,7 @@ function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImag
       .leyenda { font-size:10px; color:#777; margin-top:12px; }
     </style></head><body id="cap">
     <h1>Lista de Reparto de Viajes</h1>
-    <p>Asociación de Productores de Mejillón &nbsp;·&nbsp; Fábrica &nbsp;·&nbsp; ${hoy()} &nbsp;·&nbsp; ${todas.length} posiciones (1 batea = 1 viaje)${parte ? ` &nbsp;·&nbsp; <strong>parte ${parte.i} de ${parte.n}</strong>` : ""}</p>
+    <p>Asociación de Productores de Mejillón &nbsp;·&nbsp; Fábrica &nbsp;·&nbsp; ${cuando} &nbsp;·&nbsp; ${todas.length} posiciones (1 batea = 1 viaje)${parte ? ` &nbsp;·&nbsp; <strong>parte ${parte.i} de ${parte.n}</strong>` : ""}</p>
     <table style="width:100%;border-collapse:collapse">
       <thead><tr><th class="c" style="${TH}width:6%;text-align:center">#</th><th style="${TH}width:36%">Barco</th><th style="${TH}width:18%">Polígono</th><th class="r" style="${TH}width:20%;text-align:right">Viajes para que le toque</th><th style="${TH}width:20%;white-space:nowrap">Estado</th></tr></thead>
       <tbody>${filas}</tbody>
@@ -481,8 +482,8 @@ function buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, forImag
   </body></html>`;
 }
 
-function imprimirLista(...args) {
-  const html = buildListaHTML(...args, false).replace("</body>", "<scr" + "ipt>window.onload=()=>window.print();</scr" + "ipt></body>");
+function imprimirLista(bateas, barcos, poligonos, cierres, exclusiones, fechaLista = null) {
+  const html = buildListaHTML(bateas, barcos, poligonos, cierres, exclusiones, false, bateas, null, fechaLista).replace("</body>", "<scr" + "ipt>window.onload=()=>window.print();</scr" + "ipt></body>");
   const win = window.open("", "_blank", "width=900,height=700");
   if (win) { win.document.write(html); win.document.close(); }
   else alert("El navegador bloqueó la ventana emergente. Permite las ventanas emergentes para imprimir/guardar PDF.");
@@ -492,7 +493,7 @@ function imprimirLista(...args) {
 // borrosa, así que la lista se reparte en varias imágenes más bajas.
 const FILAS_POR_IMAGEN = 20;
 
-async function descargarImagen(bateas, barcos, poligonos, cierres, exclusiones) {
+async function descargarImagen(bateas, barcos, poligonos, cierres, exclusiones, fechaLista = null) {
   // Partes de tamaño parecido (57 filas → 19 + 19 + 19)
   const n = Math.max(1, Math.ceil(bateas.length / FILAS_POR_IMAGEN));
   const porParte = Math.ceil(bateas.length / n) || 1;
@@ -500,7 +501,7 @@ async function descargarImagen(bateas, barcos, poligonos, cierres, exclusiones) 
     for (let i = 0; i < n; i++) {
       const trozo = bateas.slice(i * porParte, (i + 1) * porParte);
       const parte = n > 1 ? { i: i + 1, n } : null;
-      const html = buildListaHTML(trozo, barcos, poligonos, cierres, exclusiones, true, bateas, parte);
+      const html = buildListaHTML(trozo, barcos, poligonos, cierres, exclusiones, true, bateas, parte, fechaLista);
       const cont = document.createElement("div");
       cont.style.cssText = "position:fixed;left:-9999px;top:0;";
       cont.innerHTML = html.replace(/<!DOCTYPE[\s\S]*?<body id="cap">/, '<div id="cap" style="width:720px;padding:24px;background:#fff;font-family:Arial,sans-serif;font-size:13px;color:#000">').replace("</body></html>", "</div>");
@@ -508,7 +509,7 @@ async function descargarImagen(bateas, barcos, poligonos, cierres, exclusiones) 
       try {
         const canvas = await html2canvas(cont.querySelector("#cap"), { scale: 2, backgroundColor: "#fff" });
         const link = document.createElement("a");
-        link.download = `lista_reparto_viajes_${hoy()}${parte ? `_parte${parte.i}de${n}` : ""}.png`;
+        link.download = `lista_reparto_viajes_${fechaLista || hoy()}${parte ? `_parte${parte.i}de${n}` : ""}.png`;
         link.href = canvas.toDataURL("image/png");
         link.click();
       } finally {
@@ -629,7 +630,81 @@ function LoginScreen({ onLoginOficinista, onLoginPatron }) {
 }
 
 /* ── TAB LISTA ─────────────────────────────────────────────── */
-function TabLista({ bateas, barcos, poligonos, cierres, exclusiones }) {
+/* ── LISTA DE UN DÍA PASADO ──────────────────────────────────
+   Reconstruye la lista tal como quedó tras el último pedido con fecha <= la
+   elegida, aplicando sus decisiones a su foto. Solo los últimos MAX_FOTOS
+   pedidos conservan foto. */
+const vigenteEn = (lista, fecha) => (lista || [])
+  .filter((x) => (x.fechaInicio || "") <= fecha && (!x.fechaFin || x.fechaFin > fecha))
+  .map((x) => ({ ...x, fechaFin: null }));
+
+function listaEnFecha(historial, fecha, barcosActuales, cierres, exclusiones) {
+  const conFoto = (historial || []).filter((p) => p.foto && p.dec);
+  const previos = conFoto.filter((p) => (p.fecha || "") <= fecha)
+    .sort((a, b) => (a.fecha || "").localeCompare(b.fecha || "") || a.ts - b.ts);
+  const p = previos[previos.length - 1];
+  if (!p) return null;
+  const bateas = aplicarPedido(desdeFoto(p.foto), p.dec).bateas;
+  const ids = new Set(bateas.map((b) => b.barcoId));
+  const barcos = [...ids].map((id) => {
+    const b = barcosActuales.find((x) => x.id === id);
+    return { ...(b || { id, nombre: "(barco dado de baja)" }), activo: true };
+  });
+  const sinFoto = (historial || []).filter((x) => x.id !== p.id && !(x.foto && x.dec) && (x.fecha || "") <= fecha &&
+    ((x.fecha || "") > p.fecha || ((x.fecha || "") === p.fecha && (x.ts || 0) > p.ts))).length;
+  const tarde = conFoto.filter((x) => x.ts > p.ts && (x.fecha || "") < p.fecha).length;
+  return { pedido: p, bateas, barcos, cierres: vigenteEn(cierres, p.fecha), exclusiones: vigenteEn(exclusiones, p.fecha), sinFoto, tarde };
+}
+
+function TabLista({ historial = [], ...props }) {
+  const [fechaVer, setFechaVer] = useState("");
+  const primera = useMemo(
+    () => historial.filter((p) => p.foto && p.dec).map((p) => p.fecha || "").sort()[0] || "",
+    [historial]
+  );
+  const pasada = useMemo(
+    () => (fechaVer ? listaEnFecha(historial, fechaVer, props.barcos, props.cierres, props.exclusiones) : null),
+    [fechaVer, historial, props.barcos, props.cierres, props.exclusiones]
+  );
+
+  const selector = primera && (
+    <Card style={{ marginBottom: 16, padding: 14 }}>
+      <div className="no-print" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span style={{ fontSize: 13, color: C.textMid, fontWeight: 600 }}>📅 Ver la lista de otro día:</span>
+        <Input type="date" value={fechaVer} max={hoy()} min={primera}
+          onChange={(e) => setFechaVer(e.target.value >= hoy() ? "" : e.target.value)} style={{ width: 170 }} />
+        {fechaVer && <Btn small onClick={() => setFechaVer("")} color={C.blue}>Volver a la lista actual</Btn>}
+        <span style={{ fontSize: 11, color: C.textDim }}>Disponible desde {primera} (últimos {MAX_FOTOS} pedidos).</span>
+      </div>
+    </Card>
+  );
+
+  if (!fechaVer) return <>{selector}<ListaReparto {...props} /></>;
+  if (!pasada) return (
+    <>{selector}
+      <Card><div style={{ fontSize: 13, color: C.textMid }}>No hay foto guardada de ningún pedido en o antes del {fechaVer}. Solo se conservan los últimos {MAX_FOTOS} pedidos.</div></Card>
+    </>
+  );
+  const p = pasada.pedido;
+  return (
+    <>{selector}
+      <Card style={{ marginBottom: 16, padding: 14, border: `1px solid ${C.orange}` }}>
+        <div style={{ fontSize: 13, color: C.text, fontWeight: 700 }}>
+          Lista del {fechaVer}: como quedó tras el pedido del {p.fecha}{p.fecha !== fechaVer ? " (último pedido hasta esa fecha)" : ""}. Solo lectura.
+        </div>
+        <div style={{ fontSize: 11, color: C.textDim, marginTop: 4, lineHeight: 1.5 }}>
+          No incluye cambios hechos fuera de los pedidos después de ese pedido (flota, bateas, reaperturas o correcciones). Cierres y barcos sin producto: los vigentes en la fecha del pedido.
+          {pasada.sinFoto > 0 && <span style={{ color: C.red }}> ⚠ Hay {pasada.sinFoto} pedido(s) en ese tramo sin foto guardada: la lista puede no ser exacta.</span>}
+          {pasada.tarde > 0 && <span style={{ color: C.orange }}> ⚠ Después de ese pedido se registraron {pasada.tarde} pedido(s) con fecha anterior; no están reflejados en esta lista.</span>}
+        </div>
+      </Card>
+      <ListaReparto {...props} bateas={pasada.bateas} barcos={pasada.barcos} cierres={pasada.cierres}
+        exclusiones={pasada.exclusiones} fechaLista={fechaVer} />
+    </>
+  );
+}
+
+function ListaReparto({ bateas, barcos, poligonos, cierres, exclusiones, fechaLista = null }) {
   const rows = bateas.map((bt) => {
     const b = barcos.find((x) => x.id === bt.barcoId);
     const pol = poligonos.find((p) => p.id === bt.poligonoId);
@@ -667,13 +742,13 @@ function TabLista({ bateas, barcos, poligonos, cierres, exclusiones }) {
   return (
     <div className="fade-in">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16, flexWrap: "wrap", gap: 8 }}>
-        <SectionTitle style={{ marginBottom: 0 }}>📋 Lista de Reparto</SectionTitle>
+        <SectionTitle style={{ marginBottom: 0 }}>📋 Lista de Reparto{fechaLista ? ` — ${fechaLista}` : ""}</SectionTitle>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }} className="no-print">
           <span className="mono" style={{ fontSize: 12, color: C.textDim, background: C.navy, padding: "4px 12px", borderRadius: 20, border: `1px solid ${C.border}` }}>
             {bateas.length} posiciones · 1 batea = 1 viaje
           </span>
-          <Btn small outline onClick={() => imprimirLista(bateas, barcos, poligonos, cierres, exclusiones)} color={C.navy}>🖨️ Imprimir / PDF</Btn>
-          <Btn small onClick={() => descargarImagen(bateas, barcos, poligonos, cierres, exclusiones)} color={C.green}>📷 Imagen</Btn>
+          <Btn small outline onClick={() => imprimirLista(bateas, barcos, poligonos, cierres, exclusiones, fechaLista)} color={C.navy}>🖨️ Imprimir / PDF</Btn>
+          <Btn small onClick={() => descargarImagen(bateas, barcos, poligonos, cierres, exclusiones, fechaLista)} color={C.green}>📷 Imagen</Btn>
         </div>
       </div>
       <DataTable
@@ -2329,7 +2404,7 @@ export default function App() {
         </nav>
 
         <main style={{ maxWidth: 960, margin: "0 auto", padding: "28px 24px" }}>
-          {tab === "lista" && <TabLista bateas={bateas} barcos={barcos} poligonos={poligonos} cierres={cierres} exclusiones={exclusiones} />}
+          {tab === "lista" && <TabLista bateas={bateas} barcos={barcos} poligonos={poligonos} cierres={cierres} exclusiones={exclusiones} historial={historial} />}
           {tab === "pedido" && <TabPedido bateas={bateas} barcos={barcos} poligonos={poligonos} cierres={cierres} exclusiones={exclusiones} setBateas={setBateas} setHistorial={setHistorial} historial={historial} pedidoActivo={pedidoActivo} setPedidoActivo={setPedidoActivo} pushUndo={pushUndo} undoStack={undoStack} onUndo={undoLast} />}
           {tab === "flota" && <TabFlota barcos={barcos} bateas={bateas} poligonos={poligonos} cierres={cierres} setBarcos={setBarcos} setBateas={setBateas} />}
           {tab === "cierres" && <TabCierres poligonos={poligonos} barcos={barcos} bateas={bateas} cierres={cierres} setCierres={setCierres} setBateas={setBateas} historial={historial} />}
